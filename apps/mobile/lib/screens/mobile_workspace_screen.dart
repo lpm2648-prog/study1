@@ -1,0 +1,2873 @@
+import 'dart:async';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../services/api_service.dart';
+
+class MobileWorkspaceScreen extends StatefulWidget {
+  const MobileWorkspaceScreen({
+    required this.account,
+    required this.onSignOut,
+    required this.onToggleTheme,
+    super.key,
+  });
+
+  final Map<String, dynamic> account;
+  final Future<void> Function() onSignOut;
+  final VoidCallback onToggleTheme;
+
+  @override
+  State<MobileWorkspaceScreen> createState() => _MobileWorkspaceScreenState();
+}
+
+class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
+  static const _dataPaths = <String, String>{
+    'branches': 'branches',
+    'courses': 'courses',
+    'batches': 'batches',
+    'students': 'students',
+    'teachers': 'teachers',
+    'attendance': 'attendance',
+    'materials': 'materials',
+    'assignments': 'assignments',
+    'submissions': 'submissions',
+    'exams': 'exams',
+    'attempts': 'exams/attempts',
+    'fees': 'fees',
+    'announcements': 'announcements',
+    'audit': 'audit-logs',
+    'timetable': 'timetable',
+    'questionTeachers': 'qa/teachers',
+    'questions': 'qa/questions',
+  };
+
+  late final Map<String, dynamic> _user = _asMap(widget.account['user']);
+  late final String _role = _user['role'] as String? ?? 'STUDENT';
+  Map<String, List<Map<String, dynamic>>> _data = {};
+  Map<String, String> _loadErrors = {};
+  bool _isLoading = true;
+  bool _isRefreshing = false;
+
+  List<_WorkspaceTab> get _tabs => _tabsForRole(_role);
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _createAnnouncement() async {
+    await _showForm(
+      'Publish institutional notice',
+      [
+        const _FormField('title', 'Notice title'),
+        const _FormField('content', 'Notice details'),
+        const _FormField(
+          'priority',
+          'Priority (NORMAL, HIGH, URGENT)',
+          initial: 'NORMAL',
+        ),
+      ],
+      (values) => HighStudyApiService.post('announcements', {
+        ...values,
+        'targetRoles': ['ALL'],
+        'senderName': _user['name'] ?? 'Administration',
+        'senderRole': _role,
+      }),
+    );
+  }
+
+  bool _canDeleteRecord(String key) {
+    if ((_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN') &&
+        ['branches', 'students', 'teachers'].contains(key)) {
+      return true;
+    }
+    return _role == 'TEACHER' && key == 'materials';
+  }
+
+  Future<void> _deleteRecord(String key, Map<String, dynamic> record) async {
+    final id = record['id'];
+    if (id is! String || id.isEmpty) {
+      _showMessage('This record cannot be deleted because it has no ID.');
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete ${_sectionName(key).toLowerCase()}?'),
+        content: Text('Delete "${_recordTitle(key, record)}" permanently?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    final endpoint = switch (key) {
+      'branches' => 'branches/$id',
+      'students' => 'admin/students/$id',
+      'teachers' => 'admin/teachers/$id',
+      'materials' => 'materials/$id',
+      _ => null,
+    };
+    if (endpoint == null) return;
+    try {
+      await HighStudyApiService.delete(endpoint);
+      await _refresh();
+      _showMessage('Record deleted.');
+    } catch (error) {
+      _showMessage('Could not delete the record: $error');
+    }
+  }
+
+  Future<void> _updateStudentFees(Map<String, dynamic> student) async {
+    final totalFee = _number(student['totalFee']);
+    await _showForm(
+      'Update student fee statement',
+      [
+        _FormField(
+          'totalFee',
+          'Total fee',
+          number: true,
+          initial: totalFee == 0 ? '' : totalFee.toStringAsFixed(0),
+        ),
+        const _FormField('componentLabel', 'Fee component', initial: 'Tuition'),
+        _FormField(
+          'componentAmount',
+          'Component amount (must equal total fee)',
+          number: true,
+          initial: totalFee == 0 ? '' : totalFee.toStringAsFixed(0),
+        ),
+      ],
+      (values) {
+        final total = values['totalFee'];
+        final amount = values['componentAmount'];
+        if (total != amount) {
+          throw const HighStudyApiException(
+            'For this update, the fee component amount must match the total.',
+          );
+        }
+        return HighStudyApiService.patch(
+          'admin/students/${Uri.encodeComponent(student['id'] as String)}/fees',
+          {
+            'totalFee': total,
+            'feeBreakdown': [
+              {'label': values['componentLabel'], 'amount': amount},
+            ],
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _shareFeeStatement(Map<String, dynamic> student) async {
+    final id = student['id'];
+    if (id is! String || id.isEmpty) return;
+    try {
+      await HighStudyApiService.patch(
+        'admin/students/${Uri.encodeComponent(id)}/fee-statement/share',
+        {},
+      );
+      await _refresh();
+      _showMessage('Fee statement shared with the parent.');
+    } catch (error) {
+      _showMessage('Could not share the fee statement: $error');
+    }
+  }
+
+  Future<void> _updateCourseFees(Map<String, dynamic> course) async {
+    final existingFee = _number(course['totalFee']);
+    await _showForm(
+      'Update course fee settings',
+      [
+        const _FormField('courseName', 'Course name'),
+        const _FormField(
+          'classLevel',
+          'Class level (optional)',
+          required: false,
+        ),
+        const _FormField('componentLabel', 'Fee component', initial: 'Tuition'),
+        _FormField(
+          'componentAmount',
+          'Component amount',
+          number: true,
+          initial: existingFee == 0 ? '' : existingFee.toStringAsFixed(0),
+        ),
+      ],
+      (values) => HighStudyApiService.patch(
+        'admin/courses/${Uri.encodeComponent(course['id'] as String)}/fees',
+        {
+          'courseName': values['courseName'],
+          if (values['classLevel']?.isNotEmpty ?? false)
+            'classLevel': values['classLevel'],
+          'feeBreakdown': [
+            {
+              'label': values['componentLabel'],
+              'amount': values['componentAmount'],
+            },
+          ],
+        },
+      ),
+    );
+  }
+
+  Future<void> _refresh() async {
+    if (mounted) {
+      setState(() {
+        _isLoading = _data.isEmpty;
+        _isRefreshing = _data.isNotEmpty;
+        _loadErrors = {};
+      });
+    }
+
+    final endpoints = Map<String, String>.from(_dataPaths);
+    if (_role != 'STUDENT') endpoints.remove('questionTeachers');
+    if (_role != 'STUDENT' && _role != 'TEACHER') endpoints.remove('questions');
+
+    final results = await Future.wait(
+      endpoints.entries.map((entry) async {
+        try {
+          final response = await HighStudyApiService.get(entry.value);
+          if (response is! List) {
+            throw const HighStudyApiException(
+              'The server returned an invalid list.',
+            );
+          }
+          return MapEntry<String, Object>(entry.key, response);
+        } catch (error) {
+          return MapEntry<String, Object>(entry.key, error);
+        }
+      }),
+    );
+
+    if (!mounted) return;
+    final nextData = Map<String, List<Map<String, dynamic>>>.from(_data);
+    final nextErrors = <String, String>{};
+    for (final result in results) {
+      if (result.value is List) {
+        nextData[result.key] = (result.value as List)
+            .whereType<Map>()
+            .map((item) => Map<String, dynamic>.from(item))
+            .toList();
+      } else {
+        nextErrors[result.key] = result.value.toString();
+      }
+    }
+    setState(() {
+      _data = nextData;
+      _loadErrors = nextErrors;
+      _isLoading = false;
+      _isRefreshing = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tabs = _tabs;
+    return DefaultTabController(
+      length: tabs.length,
+      child: Builder(
+        builder: (context) => Scaffold(
+          appBar: AppBar(
+            titleSpacing: 4,
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Mission Carrier',
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+                ),
+                Text(
+                  _roleLabel(_role),
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ],
+            ),
+            actions: [
+              if (_role == 'SUPER_ADMIN' ||
+                  _role == 'INSTITUTE_ADMIN' ||
+                  _role == 'BRANCH_ADMIN')
+                IconButton(
+                  tooltip: 'Create notice',
+                  onPressed: _createAnnouncement,
+                  icon: const Icon(Icons.add_alert_outlined),
+                ),
+              IconButton(
+                tooltip: 'Announcements',
+                onPressed: _showAnnouncements,
+                icon: Badge(
+                  isLabelVisible: (_data['announcements']?.isNotEmpty ?? false),
+                  child: const Icon(Icons.notifications_none_rounded),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Refresh',
+                onPressed: _isRefreshing ? null : _refresh,
+                icon: _isRefreshing
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded),
+              ),
+              IconButton(
+                tooltip: 'Toggle theme',
+                onPressed: widget.onToggleTheme,
+                icon: const Icon(Icons.contrast_rounded),
+              ),
+              PopupMenuButton<String>(
+                tooltip: 'Account',
+                onSelected: (value) {
+                  if (value == 'signout') widget.onSignOut();
+                  if (value == 'reset') _confirmClearData();
+                },
+                itemBuilder: (context) => [
+                  PopupMenuItem<String>(
+                    enabled: false,
+                    child: Text(_user['name'] as String? ?? 'Account'),
+                  ),
+                  if (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN')
+                    const PopupMenuItem(
+                      value: 'reset',
+                      child: Text('Data controls'),
+                    ),
+                  const PopupMenuItem(
+                    value: 'signout',
+                    child: Text('Sign out'),
+                  ),
+                ],
+              ),
+              const SizedBox(width: 4),
+            ],
+            bottom: PreferredSize(
+              preferredSize: const Size.fromHeight(48),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: TabBar(
+                  isScrollable: true,
+                  tabAlignment: TabAlignment.start,
+                  tabs: tabs.map((tab) => Tab(text: tab.label)).toList(),
+                ),
+              ),
+            ),
+          ),
+          body: _isLoading
+              ? const Center(child: CircularProgressIndicator())
+              : TabBarView(
+                  children: tabs.map((tab) => _buildTab(tab)).toList(),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTab(_WorkspaceTab tab) {
+    if (tab.id == 'overview') return _buildOverview();
+
+    final dataKeys = switch (tab.id) {
+      'live' => const ['timetable'],
+      'mylearning' => const ['materials'],
+      'assignments' when _role == 'TEACHER' => const [
+        'assignments',
+        'submissions',
+      ],
+      'qna' => const ['questions'],
+      'performance' => const ['attempts'],
+      'audit' => const ['audit'],
+      'finance' || 'fees' => const ['fees'],
+      _ => [tab.id],
+    };
+
+    final key = dataKeys.first;
+    final records = _visibleRecords(key);
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+        children: [
+          _tabHeader(tab),
+          if (tab.id == 'fees' || tab.id == 'finance') _feeSummary(),
+          if (_loadErrors.containsKey(key)) _errorCard(key),
+          if (dataKeys.length > 1)
+            for (final dataKey in dataKeys) ...[
+              _sectionTitle(_sectionName(dataKey)),
+              if (_loadErrors.containsKey(dataKey)) _errorCard(dataKey),
+              ..._recordCards(dataKey, _visibleRecords(dataKey)),
+            ]
+          else ...[
+            _tabHeader(tab),
+            if (records.isEmpty && !_loadErrors.containsKey(key))
+              _emptyState('Nothing here yet', 'New records will appear here.'),
+            ..._recordCards(key, records),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _tabHeader(_WorkspaceTab tab) {
+    final actionLabel = _actionLabel(tab.id);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  tab.label,
+                  style: Theme.of(
+                    context,
+                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${_visibleRecords(_dataKeyForTab(tab.id)).length} records',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (actionLabel != null)
+            FilledButton.tonalIcon(
+              onPressed: () => _runTabAction(tab.id),
+              icon: const Icon(Icons.add_rounded),
+              label: Text(actionLabel),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOverview() {
+    final profile = _activeProfile();
+    final name = _user['name'] as String? ?? 'there';
+    final attendance = _number(profile['attendanceRate']);
+    final score = _number(profile['overallScorePercent']);
+    final metrics = _overviewMetrics();
+
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(22),
+              gradient: const LinearGradient(
+                colors: [Color(0xFF0F172A), Color(0xFF1E3A8A)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Welcome back, $name',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 21,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _profileSubtitle(profile),
+                  style: const TextStyle(color: Color(0xFFCBD5E1)),
+                ),
+                const SizedBox(height: 18),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    if (_role == 'STUDENT') ...[
+                      _heroMetric(
+                        'Attendance',
+                        '${attendance.toStringAsFixed(1)}%',
+                      ),
+                      _heroMetric(
+                        'Study streak',
+                        '${profile['studyStreakDays'] ?? 0} days',
+                      ),
+                      _heroMetric(
+                        'Average score',
+                        '${score.toStringAsFixed(1)}%',
+                      ),
+                    ] else ...[
+                      for (final metric in metrics.take(3))
+                        _heroMetric(metric.label, metric.value),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          if (_loadErrors.isNotEmpty)
+            Card(
+              color: Theme.of(context).colorScheme.errorContainer,
+              child: ListTile(
+                leading: const Icon(Icons.cloud_off_outlined),
+                title: const Text('Some workspace data could not be loaded'),
+                subtitle: Text(
+                  '${_loadErrors.length} request(s) failed. Refresh to retry.',
+                ),
+                trailing: IconButton(
+                  onPressed: _refresh,
+                  icon: const Icon(Icons.refresh),
+                ),
+              ),
+            ),
+          if (metrics.isNotEmpty) ...[
+            _sectionTitle('Workspace at a glance'),
+            GridView.count(
+              crossAxisCount: 2,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              mainAxisSpacing: 10,
+              crossAxisSpacing: 10,
+              childAspectRatio: 1.65,
+              children: metrics
+                  .take(4)
+                  .map((metric) => _metricCard(metric))
+                  .toList(),
+            ),
+            const SizedBox(height: 20),
+          ],
+          _sectionTitle(
+            _role == 'STUDENT' ? "Today's learning" : 'Quick access',
+          ),
+          Wrap(
+            spacing: 9,
+            runSpacing: 9,
+            children: _tabs
+                .where((tab) => tab.id != 'overview')
+                .map(
+                  (tab) => ActionChip(
+                    avatar: Icon(tab.icon, size: 17),
+                    label: Text(tab.label),
+                    onPressed: () {
+                      final controller = DefaultTabController.of(context);
+                      controller.animateTo(_tabs.indexOf(tab));
+                    },
+                  ),
+                )
+                .toList(),
+          ),
+          const SizedBox(height: 20),
+          _sectionTitle('Recent announcements'),
+          ..._recordCards(
+            'announcements',
+            (_data['announcements'] ?? []).take(3).toList(),
+          ),
+          if ((_data['announcements'] ?? []).isEmpty &&
+              !_loadErrors.containsKey('announcements'))
+            _emptyState('No announcements', 'There are no recent notices.'),
+          const SizedBox(height: 12),
+          if (_role == 'STUDENT' || _role == 'PARENT') ...[
+            _sectionTitle('Upcoming assessments'),
+            ..._recordCards(
+              'exams',
+              (_data['exams'] ?? [])
+                  .where((exam) => exam['status'] != 'COMPLETED')
+                  .take(3)
+                  .toList(),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  List<_MetricValue> _overviewMetrics() {
+    final values = <_MetricValue>[
+      _MetricValue(
+        'Students',
+        '${_data['students']?.length ?? 0}',
+        Icons.school_outlined,
+      ),
+      _MetricValue(
+        'Teachers',
+        '${_data['teachers']?.length ?? 0}',
+        Icons.co_present_outlined,
+      ),
+      _MetricValue(
+        'Batches',
+        '${_data['batches']?.length ?? 0}',
+        Icons.groups_outlined,
+      ),
+      _MetricValue(
+        'Branches',
+        '${_data['branches']?.length ?? 0}',
+        Icons.apartment_outlined,
+      ),
+      _MetricValue(
+        'Assignments',
+        '${_data['assignments']?.length ?? 0}',
+        Icons.assignment_outlined,
+      ),
+      _MetricValue(
+        'Exams',
+        '${_data['exams']?.length ?? 0}',
+        Icons.quiz_outlined,
+      ),
+    ];
+    if (_role == 'STUDENT' || _role == 'PARENT') {
+      final linkedStudents = _linkedStudentRecords();
+      final attendanceRate = _role == 'STUDENT'
+          ? _activeProfile()['attendanceRate']
+          : linkedStudents.firstOrNull?['attendanceRate'];
+      final pendingFees = _role == 'STUDENT'
+          ? _activeProfile()['pendingFee']
+          : linkedStudents.fold<num>(
+              0,
+              (total, student) =>
+                  total +
+                  (student['pendingFee'] is num
+                      ? student['pendingFee'] as num
+                      : 0),
+            );
+      return [
+        _MetricValue(
+          'Attendance',
+          '${_number(attendanceRate).toStringAsFixed(1)}%',
+          Icons.event_available_outlined,
+        ),
+        _MetricValue(
+          'Pending fees',
+          _currency(pendingFees),
+          Icons.payments_outlined,
+        ),
+        _MetricValue(
+          'Assignments',
+          '${_data['assignments']?.length ?? 0}',
+          Icons.assignment_outlined,
+        ),
+        _MetricValue(
+          'Upcoming tests',
+          '${_data['exams']?.length ?? 0}',
+          Icons.quiz_outlined,
+        ),
+      ];
+    }
+    if (_role == 'TEACHER') {
+      return [
+        _MetricValue(
+          'My batches',
+          '${_data['batches']?.length ?? 0}',
+          Icons.groups_outlined,
+        ),
+        _MetricValue(
+          'Students',
+          '${_data['students']?.length ?? 0}',
+          Icons.school_outlined,
+        ),
+        _MetricValue(
+          'Assignments',
+          '${_data['assignments']?.length ?? 0}',
+          Icons.assignment_outlined,
+        ),
+        _MetricValue(
+          'Submissions',
+          '${_data['submissions']?.length ?? 0}',
+          Icons.task_alt_outlined,
+        ),
+      ];
+    }
+    return values;
+  }
+
+  Widget _metricCard(_MetricValue metric) {
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          children: [
+            CircleAvatar(
+              backgroundColor: colors.primaryContainer,
+              foregroundColor: colors.onPrimaryContainer,
+              child: Icon(metric.icon, size: 19),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    metric.value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    metric.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _feeSummary() {
+    final students = switch (_role) {
+      'STUDENT' => [_activeProfile()],
+      'PARENT' => _linkedStudentRecords(),
+      _ => _data['students'] ?? <Map<String, dynamic>>[],
+    };
+    final total = students.fold<double>(
+      0,
+      (sum, student) => sum + _number(student['totalFee']),
+    );
+    final paid = students.fold<double>(
+      0,
+      (sum, student) => sum + _number(student['paidFee']),
+    );
+    final pending = students.fold<double>(
+      0,
+      (sum, student) => sum + _number(student['pendingFee']),
+    );
+    return Card(
+      margin: const EdgeInsets.only(bottom: 16),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              _role == 'STUDENT' || _role == 'PARENT'
+                  ? 'Fee summary'
+                  : 'Collections summary',
+              style: Theme.of(
+                context,
+              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 20,
+              runSpacing: 12,
+              children: [
+                _feeAmount('Total', total),
+                _feeAmount('Paid', paid),
+                _feeAmount('Pending', pending),
+              ],
+            ),
+            for (final student in students)
+              if (student['feeBreakdown'] is List) ...[
+                const Divider(height: 24),
+                Text(
+                  student['fullName'] as String? ?? 'Fee breakdown',
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+                ...(student['feeBreakdown'] as List).whereType<Map>().map(
+                  (item) => ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(item['label']?.toString() ?? 'Fee'),
+                    trailing: Text(_currency(item['amount'])),
+                  ),
+                ),
+              ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _feeAmount(String label, double amount) => SizedBox(
+    width: 96,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 2),
+        Text(
+          _currency(amount),
+          style: const TextStyle(fontWeight: FontWeight.w800),
+        ),
+      ],
+    ),
+  );
+
+  List<Map<String, dynamic>> _visibleRecords(String key) {
+    final records = _data[key] ?? [];
+    if (_role == 'BRANCH_ADMIN') {
+      final branchId = _user['branchId'];
+      if (branchId is String && branchId.isNotEmpty) {
+        if (key == 'batches') {
+          return records.where((item) => item['branchId'] == branchId).toList();
+        }
+        if (key == 'students') {
+          return records.where((item) => item['branchId'] == branchId).toList();
+        }
+        if (key == 'attendance') {
+          final branchStudentIds = (_data['students'] ?? [])
+              .where((student) => student['branchId'] == branchId)
+              .map((student) => student['id'])
+              .toSet();
+          return records
+              .where((item) => branchStudentIds.contains(item['studentId']))
+              .toList();
+        }
+      }
+    }
+    if (_role == 'STUDENT') {
+      final profile = _activeProfile();
+      final batchId = profile['batchId'];
+      if (key == 'assignments' && batchId is String) {
+        return records.where((item) => item['batchId'] == batchId).toList();
+      }
+      if (key == 'attendance') {
+        final studentId = profile['id'];
+        return records.where((item) => item['studentId'] == studentId).toList();
+      }
+      if (key == 'fees') {
+        return records
+            .where((item) => item['studentId'] == profile['id'])
+            .toList();
+      }
+      if (key == 'exams' && profile['batchName'] is String) {
+        return records.where((item) {
+          final batchNames = item['batchNames'];
+          return item['status'] != 'COMPLETED' &&
+              (batchNames is! List ||
+                  batchNames.isEmpty ||
+                  batchNames.contains(profile['batchName']));
+        }).toList();
+      }
+    }
+    if (_role == 'PARENT') {
+      final studentIds = _linkedStudentRecords()
+          .map((student) => student['id'])
+          .whereType<String>()
+          .toSet();
+      if (key == 'students') {
+        return records
+            .where((item) => studentIds.contains(item['id']))
+            .toList();
+      }
+      if (key == 'attendance' ||
+          key == 'fees' ||
+          key == 'attempts' ||
+          key == 'assignments') {
+        return records
+            .where((item) => studentIds.contains(item['studentId']))
+            .toList();
+      }
+    }
+    return records;
+  }
+
+  List<Map<String, dynamic>> _linkedStudentRecords() {
+    final linked = _activeProfile()['linkedStudents'];
+    if (linked is! List) return [];
+    final studentIds = linked
+        .whereType<Map>()
+        .map((entry) => entry['studentId'])
+        .whereType<String>()
+        .toSet();
+    return (_data['students'] ?? [])
+        .where((student) => studentIds.contains(student['id']))
+        .toList();
+  }
+
+  List<Widget> _recordCards(String key, List<Map<String, dynamic>> records) {
+    return records.map((record) {
+      final title = _recordTitle(key, record);
+      final subtitle = _recordSubtitle(key, record);
+      return Card(
+        margin: const EdgeInsets.only(bottom: 10),
+        clipBehavior: Clip.antiAlias,
+        child: ExpansionTile(
+          leading: CircleAvatar(
+            backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+            child: Icon(_iconForData(key), size: 19),
+          ),
+          title: Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          subtitle: subtitle.isEmpty
+              ? null
+              : Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          children: [
+            ...record.entries
+                .where((entry) => entry.key != 'id' && entry.value != null)
+                .take(10)
+                .map(
+                  (entry) => Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 108,
+                          child: Text(
+                            _humanize(entry.key),
+                            style: Theme.of(context).textTheme.labelMedium,
+                          ),
+                        ),
+                        Expanded(child: Text(_formatValue(entry.value))),
+                      ],
+                    ),
+                  ),
+                ),
+            if (_canDeleteRecord(key))
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => _deleteRecord(key, record),
+                  icon: const Icon(Icons.delete_outline),
+                  label: const Text('Delete'),
+                ),
+              ),
+            if (key == 'students' &&
+                (_role == 'SUPER_ADMIN' ||
+                    _role == 'INSTITUTE_ADMIN' ||
+                    _role == 'BRANCH_ADMIN'))
+              Wrap(
+                spacing: 8,
+                children: [
+                  TextButton.icon(
+                    onPressed: () => _updateStudentFees(record),
+                    icon: const Icon(Icons.edit_note_outlined),
+                    label: const Text('Fee settings'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => _shareFeeStatement(record),
+                    icon: const Icon(Icons.share_outlined),
+                    label: const Text('Share statement'),
+                  ),
+                ],
+              ),
+            if (key == 'courses' &&
+                (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN'))
+              TextButton.icon(
+                onPressed: () => _updateCourseFees(record),
+                icon: const Icon(Icons.payments_outlined),
+                label: const Text('Course fee settings'),
+              ),
+            if (key == 'exams' && record['questions'] is List)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: FilledButton.icon(
+                    onPressed: () => _launchExam(record),
+                    icon: const Icon(Icons.play_arrow_rounded),
+                    label: const Text('Start exam'),
+                  ),
+                ),
+              ),
+            if (key == 'assignments' && _role == 'STUDENT')
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () => _submitAssignment(record),
+                    icon: const Icon(Icons.upload_file_outlined),
+                    label: const Text('Submit work'),
+                  ),
+                ),
+              ),
+            if (key == 'questions' && _role == 'TEACHER')
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: FilledButton.tonalIcon(
+                    onPressed: record['answerText'] == null
+                        ? () => _answerQuestion(record)
+                        : null,
+                    icon: const Icon(Icons.reply_rounded),
+                    label: Text(
+                      record['answerText'] == null
+                          ? 'Answer question'
+                          : 'Answered',
+                    ),
+                  ),
+                ),
+              ),
+            if (key == 'materials' && record['fileUrl'] is String)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: OutlinedButton.icon(
+                    onPressed: () => _openLink(record['fileUrl'] as String),
+                    icon: const Icon(Icons.open_in_new),
+                    label: const Text('Open material'),
+                  ),
+                ),
+              ),
+            if (key == 'timetable' && record['liveClassUrl'] is String)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () =>
+                        _openLink(record['liveClassUrl'] as String),
+                    icon: const Icon(Icons.play_circle_outline),
+                    label: const Text('Join live class'),
+                  ),
+                ),
+              ),
+            if (key == 'submissions' && _role == 'TEACHER')
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () => _evaluateSubmission(record),
+                    icon: const Icon(Icons.rate_review_outlined),
+                    label: const Text('Evaluate'),
+                  ),
+                ),
+              ),
+            if (key == 'attempts' && record['percentage'] != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Score: ${_number(record['percentage']).toStringAsFixed(1)}%',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    }).toList();
+  }
+
+  Widget _errorCard(String key) {
+    return Card(
+      color: Theme.of(context).colorScheme.errorContainer,
+      child: ListTile(
+        leading: const Icon(Icons.error_outline),
+        title: Text('Could not load ${_sectionName(key).toLowerCase()}'),
+        subtitle: Text(_loadErrors[key] ?? 'Unknown error'),
+        trailing: IconButton(
+          tooltip: 'Retry',
+          onPressed: _refresh,
+          icon: const Icon(Icons.refresh),
+        ),
+      ),
+    );
+  }
+
+  Widget _emptyState(String title, String subtitle) => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        children: [
+          const Icon(Icons.inbox_outlined, size: 36),
+          const SizedBox(height: 8),
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 4),
+          Text(subtitle, textAlign: TextAlign.center),
+        ],
+      ),
+    ),
+  );
+
+  Widget _sectionTitle(String title) => Padding(
+    padding: const EdgeInsets.only(bottom: 10, top: 4),
+    child: Text(
+      title,
+      style: Theme.of(
+        context,
+      ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+    ),
+  );
+
+  Widget _heroMetric(String label, String value) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+    decoration: BoxDecoration(
+      color: Colors.white.withValues(alpha: 0.12),
+      borderRadius: BorderRadius.circular(12),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          value,
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.w800,
+            fontSize: 15,
+          ),
+        ),
+        Text(label, style: const TextStyle(color: Color(0xFFCBD5E1))),
+      ],
+    ),
+  );
+
+  Future<void> _runTabAction(String tabId) async {
+    switch (tabId) {
+      case 'branches':
+        await _showForm('Add branch', [
+          const _FormField('name', 'Branch name'),
+          const _FormField('code', 'Branch code'),
+          const _FormField('city', 'City'),
+          const _FormField('address', 'Address', required: false),
+          const _FormField('phone', 'Phone', required: false),
+          const _FormField('email', 'Email', required: false),
+        ], (values) => HighStudyApiService.post('branches', values));
+      case 'courses':
+        await _showForm('Create course', [
+          const _FormField('name', 'Course name'),
+          const _FormField('code', 'Course code'),
+          const _FormField('targetExam', 'Target exam'),
+          const _FormField('durationMonths', 'Duration (months)', number: true),
+          const _FormField('totalFee', 'Total fee', number: true),
+          const _FormField('description', 'Description', required: false),
+        ], (values) => HighStudyApiService.post('courses', values));
+      case 'batches':
+        final branch = _data['branches']?.firstOrNull ?? {};
+        final course = _data['courses']?.firstOrNull ?? {};
+        await _showForm('Schedule batch', [
+          const _FormField('name', 'Batch name'),
+          const _FormField('code', 'Batch code'),
+          _FormField(
+            'branchId',
+            'Branch ID',
+            required: false,
+            initial: '${branch['id'] ?? ''}',
+          ),
+          _FormField(
+            'branchName',
+            'Branch name',
+            required: false,
+            initial: '${branch['name'] ?? ''}',
+          ),
+          _FormField(
+            'courseId',
+            'Course ID',
+            required: false,
+            initial: '${course['id'] ?? ''}',
+          ),
+          _FormField(
+            'courseName',
+            'Course name',
+            required: false,
+            initial: '${course['name'] ?? ''}',
+          ),
+          const _FormField('roomNumber', 'Room', required: false),
+          const _FormField('timing', 'Timing', required: false),
+          const _FormField('maxCapacity', 'Maximum capacity', number: true),
+        ], (values) => HighStudyApiService.post('batches', values));
+      case 'students':
+        final branch = _data['branches']?.firstOrNull ?? {};
+        final course = _data['courses']?.firstOrNull ?? {};
+        final batch = _data['batches']?.firstOrNull ?? {};
+        await _showForm('Admit student', [
+          const _FormField('fullName', 'Student full name'),
+          const _FormField('email', 'Email'),
+          const _FormField('phone', 'Phone'),
+          const _FormField(
+            'dateOfBirth',
+            'Date of birth (YYYY-MM-DD)',
+            required: false,
+          ),
+          const _FormField(
+            'gender',
+            'Gender (MALE, FEMALE, OTHER)',
+            required: false,
+            initial: 'OTHER',
+          ),
+          _FormField(
+            'branchId',
+            'Branch ID',
+            required: false,
+            initial: '${branch['id'] ?? ''}',
+          ),
+          _FormField(
+            'branchName',
+            'Branch name',
+            required: false,
+            initial: '${branch['name'] ?? ''}',
+          ),
+          _FormField(
+            'courseId',
+            'Course ID',
+            required: false,
+            initial: '${course['id'] ?? ''}',
+          ),
+          _FormField(
+            'courseName',
+            'Course name',
+            required: false,
+            initial: '${course['name'] ?? ''}',
+          ),
+          _FormField(
+            'batchId',
+            'Batch ID',
+            required: false,
+            initial: '${batch['id'] ?? ''}',
+          ),
+          _FormField(
+            'batchName',
+            'Batch name',
+            required: false,
+            initial: '${batch['name'] ?? ''}',
+          ),
+          const _FormField('rollNumber', 'Roll number', required: false),
+          const _FormField('studentLoginId', 'Student login ID'),
+          const _FormField('studentPassword', 'Student password', secret: true),
+          const _FormField('parentName', 'Parent / guardian'),
+          const _FormField('parentEmail', 'Parent email'),
+          const _FormField('parentPhone', 'Parent phone'),
+          const _FormField('parentLoginId', 'Parent login ID'),
+          const _FormField('parentPassword', 'Parent password', secret: true),
+          const _FormField('totalFee', 'Total fee', number: true),
+        ], _createStudentAccounts);
+      case 'teachers':
+        await _showForm('Add teacher', [
+          const _FormField('fullName', 'Full name'),
+          const _FormField('email', 'Email'),
+          const _FormField('phone', 'Phone'),
+          const _FormField('designation', 'Designation', required: false),
+          const _FormField('department', 'Department', required: false),
+          const _FormField('specialization', 'Specialization'),
+          const _FormField('loginId', 'Teacher login ID'),
+          const _FormField('password', 'Teacher password', secret: true),
+          const _FormField('qualifications', 'Qualifications', required: false),
+          const _FormField(
+            'experienceYears',
+            'Experience (years)',
+            number: true,
+            required: false,
+          ),
+          _FormField(
+            'branchId',
+            'Branch ID',
+            required: false,
+            initial: '${_data['branches']?.firstOrNull?['id'] ?? ''}',
+          ),
+          const _FormField('branchName', 'Branch name', required: false),
+        ], _createTeacherAccount);
+      case 'attendance':
+        await _markAttendance();
+      case 'materials':
+        await _uploadMaterial();
+      case 'assignments':
+        await _showForm(
+          'Post assignment',
+          [
+            const _FormField('title', 'Assignment title'),
+            const _FormField('description', 'Instructions'),
+            const _FormField('subjectName', 'Subject'),
+            _FormField(
+              'batchId',
+              'Batch ID',
+              initial: '${_data['batches']?.firstOrNull?['id'] ?? ''}',
+            ),
+            _FormField(
+              'batchName',
+              'Batch name',
+              initial: '${_data['batches']?.firstOrNull?['name'] ?? ''}',
+            ),
+            const _FormField('dueDate', 'Due date (YYYY-MM-DD)'),
+            const _FormField('maxMarks', 'Maximum marks', number: true),
+          ],
+          (values) => HighStudyApiService.post('assignments', {
+            ...values,
+            'assignedByTeacherName': _user['name'],
+          }),
+        );
+      case 'exams':
+        await _createExam();
+      case 'qna':
+        if (_role == 'STUDENT') {
+          await _askTeacher();
+        } else {
+          _showMessage('Select a question to answer it.');
+        }
+      case 'fees' || 'finance':
+        await _collectFee();
+      case 'ai':
+        await _openAiTutor();
+      case 'live':
+        _showMessage(
+          'Open a class from the timetable to view its class details.',
+        );
+    }
+  }
+
+  Future<void> _showForm(
+    String title,
+    List<_FormField> fields,
+    Future<dynamic> Function(Map<String, dynamic>) submit,
+  ) async {
+    final values = await showModalBottomSheet<Map<String, String>>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => _RecordFormSheet(title: title, fields: fields),
+    );
+    if (values == null) return;
+
+    final payload = <String, dynamic>{};
+    for (final field in fields) {
+      final value = values[field.key]?.trim() ?? '';
+      if (value.isEmpty) continue;
+      if (field.number) {
+        final number = num.tryParse(value);
+        if (number == null) {
+          _showMessage('${field.label} must be a number.');
+          return;
+        }
+        payload[field.key] = number;
+      } else {
+        payload[field.key] = value;
+      }
+    }
+
+    try {
+      await submit(payload);
+      await _refresh();
+      _showMessage('$title saved.');
+    } catch (error) {
+      _showMessage('Could not save $title: $error');
+    }
+  }
+
+  Future<void> _createExam() async {
+    await _showForm(
+      'Create online assessment',
+      [
+        const _FormField('title', 'Exam title'),
+        const _FormField('courseName', 'Course name', required: false),
+        const _FormField('totalMarks', 'Total marks', number: true),
+        const _FormField('passingMarks', 'Passing marks', number: true),
+        const _FormField('durationMinutes', 'Duration (minutes)', number: true),
+        const _FormField('subjectName', 'Question subject'),
+        const _FormField('questionText', 'Question'),
+        const _FormField('optionA', 'Option A'),
+        const _FormField('optionB', 'Option B'),
+        const _FormField('optionC', 'Option C'),
+        const _FormField('optionD', 'Option D'),
+        const _FormField('correctOption', 'Correct option (A, B, C or D)'),
+        const _FormField('explanation', 'Answer explanation', required: false),
+      ],
+      (values) {
+        final correctOption = (values.remove('correctOption') as String? ?? 'A')
+            .trim()
+            .toUpperCase();
+        final subjectName = values.remove('subjectName') ?? 'Physics';
+        final questionText = values.remove('questionText') ?? '';
+        final explanation = values.remove('explanation') ?? '';
+        final options = ['A', 'B', 'C', 'D']
+            .map(
+              (letter) => {
+                'id': letter,
+                'optionText': values.remove('option$letter') ?? '',
+                'isCorrect': letter == correctOption,
+              },
+            )
+            .toList();
+        if (!['A', 'B', 'C', 'D'].contains(correctOption)) {
+          throw const HighStudyApiException(
+            'Correct option must be A, B, C or D.',
+          );
+        }
+        return HighStudyApiService.post('exams', {
+          ...values,
+          'questions': [
+            {
+              'subjectName': subjectName,
+              'questionText': questionText,
+              'options': options,
+              'explanation': explanation,
+            },
+          ],
+        });
+      },
+    );
+  }
+
+  Future<dynamic> _createStudentAccounts(Map<String, dynamic> values) async {
+    final totalFee = values['totalFee'];
+    if (totalFee is! int || totalFee < 0 || totalFee > 200000) {
+      throw const HighStudyApiException(
+        'Student fees must be a whole number between ₹0 and ₹2,00,000.',
+      );
+    }
+    final studentRow = await HighStudyApiService.post('students', {
+      for (final entry in values.entries)
+        if (![
+          'studentLoginId',
+          'studentPassword',
+          'parentLoginId',
+          'parentPassword',
+        ].contains(entry.key))
+          entry.key: entry.value,
+    });
+    if (studentRow is! Map) {
+      throw const HighStudyApiException(
+        'The student was saved, but the server returned invalid profile data.',
+      );
+    }
+
+    final row = Map<String, dynamic>.from(studentRow);
+    final studentUserId = _newId('user-student');
+    final parentUserId = _newId('user-parent');
+    final studentId = row['id'] as String? ?? _newId('student');
+    final now = DateTime.now().toIso8601String();
+    final studentProfile = <String, dynamic>{
+      'id': studentId,
+      'userId': studentUserId,
+      'enrollmentNumber': row['enrollmentNumber'],
+      'fullName': values['fullName'],
+      'email': values['email'],
+      'phone': values['phone'],
+      'dateOfBirth': values['dateOfBirth'] ?? '',
+      'gender': values['gender'] ?? 'OTHER',
+      'branchId': values['branchId'] ?? row['branchId'],
+      'branchName': values['branchName'] ?? row['branchName'],
+      'courseId': values['courseId'] ?? row['courseId'],
+      'courseName': values['courseName'] ?? row['courseName'],
+      'batchId': values['batchId'] ?? row['batchId'],
+      'batchName': values['batchName'] ?? row['batchName'],
+      'rollNumber': values['rollNumber'] ?? row['rollNumber'],
+      'admissionDate': row['admissionDate'] ?? now.substring(0, 10),
+      'parentUserId': parentUserId,
+      'parentName': values['parentName'],
+      'parentPhone': values['parentPhone'],
+      'parentEmail': values['parentEmail'],
+      'parentRelation': 'GUARDIAN',
+      'attendanceRate': 100,
+      'studyStreakDays': 0,
+      'overallScorePercent': 0,
+      'totalFee': totalFee,
+      'feeBreakdown': [
+        {'label': 'Tuition', 'amount': totalFee},
+      ],
+      'paidFee': 0,
+      'pendingFee': totalFee,
+      'status': 'ACTIVE',
+    };
+    final parentProfile = <String, dynamic>{
+      'id': _newId('parent'),
+      'userId': parentUserId,
+      'fullName': values['parentName'],
+      'email': values['parentEmail'],
+      'phone': values['parentPhone'],
+      'occupation': '',
+      'address': '',
+      'linkedStudents': [
+        {
+          'studentId': studentId,
+          'enrollmentNumber': row['enrollmentNumber'],
+          'studentName': values['fullName'],
+          'batchName': values['batchName'] ?? row['batchName'],
+          'branchName': values['branchName'] ?? row['branchName'],
+          'attendancePercent': 100,
+          'pendingFee': totalFee,
+        },
+      ],
+    };
+
+    try {
+      await HighStudyApiService.postJson('admin/accounts', [
+        {
+          'id': studentUserId,
+          'loginId': values['studentLoginId'],
+          'password': values['studentPassword'],
+          'role': 'STUDENT',
+          'name': values['fullName'],
+          'email': values['email'],
+          'phone': values['phone'],
+          'branchId': studentProfile['branchId'],
+          'branchName': studentProfile['branchName'],
+          'profiles': [
+            {'role': 'STUDENT', 'profile': studentProfile},
+          ],
+        },
+        {
+          'id': parentUserId,
+          'loginId': values['parentLoginId'],
+          'password': values['parentPassword'],
+          'role': 'PARENT',
+          'name': values['parentName'],
+          'email': values['parentEmail'],
+          'phone': values['parentPhone'],
+          'branchId': studentProfile['branchId'],
+          'branchName': studentProfile['branchName'],
+          'profiles': [
+            {'role': 'PARENT', 'profile': parentProfile},
+            {'role': 'STUDENT', 'profile': studentProfile},
+          ],
+        },
+      ]);
+    } catch (error) {
+      await _refresh();
+      throw HighStudyApiException(
+        'The student roster entry was saved, but login account creation failed: $error',
+      );
+    }
+    return row;
+  }
+
+  Future<dynamic> _createTeacherAccount(Map<String, dynamic> values) async {
+    final teacherRow = await HighStudyApiService.post('teachers', {
+      for (final entry in values.entries)
+        if (entry.key != 'loginId' && entry.key != 'password')
+          entry.key: entry.value,
+    });
+    if (teacherRow is! Map) {
+      throw const HighStudyApiException(
+        'The teacher was saved, but the server returned invalid profile data.',
+      );
+    }
+
+    final row = Map<String, dynamic>.from(teacherRow);
+    final userId = _newId('user-teacher');
+    final profile = <String, dynamic>{
+      'id': row['id'],
+      'userId': userId,
+      'employeeCode': row['employeeCode'],
+      'fullName': values['fullName'],
+      'email': values['email'],
+      'phone': values['phone'],
+      'specialization': values['specialization'],
+      'qualification': values['qualifications'] ?? row['qualifications'],
+      'experienceYears': values['experienceYears'] ?? row['experienceYears'],
+      'assignedBranchIds': values['branchId'] is String
+          ? [values['branchId']]
+          : <String>[],
+      'assignedSubjectIds': <String>[],
+      'assignedSubjects': [values['specialization']],
+      'assignedBatches': <Map<String, dynamic>>[],
+      'rating': 5,
+      'joiningDate': row['joiningDate'],
+    };
+    try {
+      await HighStudyApiService.postJson('admin/accounts', [
+        {
+          'id': userId,
+          'loginId': values['loginId'],
+          'password': values['password'],
+          'role': 'TEACHER',
+          'name': values['fullName'],
+          'email': values['email'],
+          'phone': values['phone'],
+          'branchId': values['branchId'],
+          'branchName': values['branchName'],
+          'profiles': [
+            {'role': 'TEACHER', 'profile': profile},
+          ],
+        },
+      ]);
+    } catch (error) {
+      await _refresh();
+      throw HighStudyApiException(
+        'The teacher roster entry was saved, but login account creation failed: $error',
+      );
+    }
+    return row;
+  }
+
+  String _newId(String prefix) =>
+      '$prefix-${DateTime.now().microsecondsSinceEpoch}';
+
+  Future<void> _markAttendance() async {
+    final availableStudents = _visibleRecords('students');
+    if (availableStudents.isEmpty) {
+      _showMessage('There are no students available to mark attendance.');
+      return;
+    }
+    final batchId = availableStudents.first['batchId'] as String? ?? '';
+    final students = availableStudents
+        .where((student) => student['batchId'] == batchId)
+        .toList();
+    final batchName = students.first['batchName'] as String? ?? 'Current batch';
+    final statuses = <String, String>{
+      for (final student in students)
+        if (student['id'] is String) student['id'] as String: 'PRESENT',
+    };
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Mark attendance'),
+          content: SizedBox(
+            width: 420,
+            child: ListView(
+              shrinkWrap: true,
+              children: students.take(60).map((student) {
+                final id = student['id'] as String? ?? '';
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(student['fullName'] as String? ?? 'Student'),
+                  subtitle: Text('Roll ${student['rollNumber'] ?? '—'}'),
+                  trailing: DropdownButton<String>(
+                    value: statuses[id] ?? 'PRESENT',
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'PRESENT',
+                        child: Text('Present'),
+                      ),
+                      DropdownMenuItem(value: 'ABSENT', child: Text('Absent')),
+                      DropdownMenuItem(value: 'LATE', child: Text('Late')),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) {
+                        setDialogState(() => statuses[id] = value);
+                      }
+                    },
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Save attendance'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      await HighStudyApiService.post('attendance/batch', {
+        'batchId': batchId,
+        'batchName': batchName,
+        'markedByTeacherName': _user['name'],
+        'records': students.take(60).map((student) {
+          final id = student['id'] as String? ?? '';
+          return {
+            'studentId': id,
+            'studentName': student['fullName'] ?? 'Student',
+            'roll': student['rollNumber'] ?? '',
+            'status': statuses[id] ?? 'PRESENT',
+          };
+        }).toList(),
+      });
+      await _refresh();
+      _showMessage('Attendance saved.');
+    } catch (error) {
+      _showMessage('Could not save attendance: $error');
+    }
+  }
+
+  Future<void> _submitAssignment(Map<String, dynamic> assignment) async {
+    final student = _activeProfile();
+    await _showForm(
+      'Submit ${assignment['title'] ?? 'assignment'}',
+      [
+        const _FormField('attachmentUrl', 'Submission file URL'),
+        const _FormField('remarks', 'Note to teacher', required: false),
+      ],
+      (values) => HighStudyApiService.post('submissions', {
+        ...values,
+        'assignmentId': assignment['id'],
+        'studentId': student['id'] ?? _user['id'],
+        'studentName': student['fullName'] ?? _user['name'],
+      }),
+    );
+  }
+
+  Future<void> _uploadMaterial() async {
+    final values = await showModalBottomSheet<Map<String, String>>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => const _RecordFormSheet(
+        title: 'Publish study material',
+        fields: [
+          _FormField('title', 'Title'),
+          _FormField('subjectName', 'Subject'),
+          _FormField('chapterName', 'Chapter', required: false),
+          _FormField(
+            'type',
+            'Type (PDF_NOTE, VIDEO_LECTURE, etc.)',
+            required: false,
+            initial: 'PDF_NOTE',
+          ),
+          _FormField('description', 'Description', required: false),
+          _FormField(
+            'durationMinutes',
+            'Duration in minutes',
+            number: true,
+            required: false,
+          ),
+        ],
+      ),
+    );
+    if (values == null) return;
+
+    final file = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: const [
+        'pdf',
+        'mp4',
+        'mov',
+        'm4v',
+        'png',
+        'jpg',
+        'jpeg',
+      ],
+    );
+    if (file == null) return;
+    final path = file.path;
+    if (path == null) {
+      _showMessage('Could not access the selected file on this device.');
+      return;
+    }
+
+    final payload = <String, dynamic>{};
+    for (final field in const [
+      _FormField(
+        'durationMinutes',
+        'Duration in minutes',
+        number: true,
+        required: false,
+      ),
+    ]) {
+      final value = values[field.key]?.trim() ?? '';
+      if (value.isNotEmpty) {
+        final number = num.tryParse(value);
+        if (number == null) {
+          _showMessage('${field.label} must be a number.');
+          return;
+        }
+        payload[field.key] = number;
+      }
+    }
+    for (final field in const [
+      _FormField('title', 'Title'),
+      _FormField('subjectName', 'Subject'),
+      _FormField('chapterName', 'Chapter', required: false),
+      _FormField('type', 'Type', required: false),
+      _FormField('description', 'Description', required: false),
+    ]) {
+      final value = values[field.key]?.trim() ?? '';
+      if (value.isNotEmpty) payload[field.key] = value;
+    }
+
+    try {
+      final uploaded = await HighStudyApiService.uploadMaterialFile(
+        path,
+        file.name,
+      );
+      await HighStudyApiService.post('materials', {
+        ...payload,
+        'fileUrl': uploaded['fileUrl'],
+        'fileSizeBytes': uploaded['fileSizeBytes'],
+        'uploaderTeacherName': _user['name'],
+      });
+      await _refresh();
+      _showMessage('Study material uploaded.');
+    } catch (error) {
+      _showMessage('Could not upload the study material: $error');
+    }
+  }
+
+  Future<void> _openLink(String value) async {
+    final uri = Uri.tryParse(HighStudyApiService.resolveUrl(value));
+    if (uri == null || !uri.hasScheme) {
+      _showMessage('This link is invalid.');
+      return;
+    }
+    try {
+      final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!opened) _showMessage('No app could open this link.');
+    } catch (error) {
+      _showMessage('Could not open this link: $error');
+    }
+  }
+
+  Future<void> _answerQuestion(Map<String, dynamic> question) async {
+    await _showForm(
+      'Answer student question',
+      [const _FormField('answerText', 'Your answer')],
+      (values) => HighStudyApiService.patch(
+        'qa/questions/${Uri.encodeComponent(question['id'] as String)}/answer',
+        values,
+      ),
+    );
+  }
+
+  Future<void> _evaluateSubmission(Map<String, dynamic> submission) async {
+    await _showForm(
+      'Evaluate submission',
+      [
+        const _FormField('obtainedMarks', 'Marks awarded', number: true),
+        const _FormField('teacherFeedback', 'Feedback', required: false),
+      ],
+      (values) => HighStudyApiService.patch(
+        'submissions/${Uri.encodeComponent(submission['id'] as String)}/evaluate',
+        values,
+      ),
+    );
+  }
+
+  Future<void> _askTeacher() async {
+    final teachers = _data['questionTeachers'] ?? [];
+    if (teachers.isEmpty) {
+      _showMessage('No teachers are available for questions.');
+      return;
+    }
+    String? teacherId = teachers.first['userId'] as String?;
+    String? subject =
+        (teachers.first['subjects'] as List?)?.firstOrNull as String?;
+    final questionController = TextEditingController();
+
+    final submitted = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final teacher = teachers.firstWhere(
+            (item) => item['userId'] == teacherId,
+            orElse: () => teachers.first,
+          );
+          final subjects = (teacher['subjects'] as List? ?? []).cast<String>();
+          if (subject == null || !subjects.contains(subject)) {
+            subject = subjects.firstOrNull;
+          }
+          return AlertDialog(
+            title: const Text('Ask your teacher'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: teacherId,
+                  decoration: const InputDecoration(labelText: 'Teacher'),
+                  items: teachers
+                      .map(
+                        (item) => DropdownMenuItem<String>(
+                          value: item['userId'] as String,
+                          child: Text(item['name'] as String? ?? 'Teacher'),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) => setDialogState(() {
+                    teacherId = value;
+                    subject = null;
+                  }),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: subject,
+                  decoration: const InputDecoration(labelText: 'Subject'),
+                  items: subjects
+                      .map(
+                        (value) => DropdownMenuItem<String>(
+                          value: value,
+                          child: Text(value),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (value) => setDialogState(() => subject = value),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: questionController,
+                  minLines: 3,
+                  maxLines: 6,
+                  decoration: const InputDecoration(
+                    labelText: 'Your question',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Send'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (submitted != true) {
+      questionController.dispose();
+      return;
+    }
+    try {
+      await HighStudyApiService.post('qa/questions', {
+        'teacherUserId': teacherId,
+        'subjectName': subject,
+        'questionText': questionController.text.trim(),
+      });
+      await _refresh();
+      _showMessage('Question sent.');
+    } catch (error) {
+      _showMessage('Could not send your question: $error');
+    } finally {
+      questionController.dispose();
+    }
+  }
+
+  Future<void> _collectFee() async {
+    final student = await _chooseFeeStudent();
+    if (student == null) {
+      if ((_data['students'] ?? []).isEmpty) {
+        _showMessage('No student account is available for a fee payment.');
+      }
+      return;
+    }
+    if (student['id'] == null) {
+      _showMessage('No student account is available for a fee payment.');
+      return;
+    }
+    await _showForm(
+      'Record fee payment',
+      [
+        const _FormField('amount', 'Amount', number: true),
+        const _FormField(
+          'paymentMethod',
+          'Payment method (UPI, CASH, etc.)',
+          initial: 'UPI',
+        ),
+        const _FormField(
+          'feeType',
+          'Installment type',
+          initial: 'FIRST_INSTALLMENT',
+        ),
+      ],
+      (values) => HighStudyApiService.post('fees/collect', {
+        ...values,
+        'studentId': student['id'],
+      }),
+    );
+  }
+
+  Future<Map<String, dynamic>?> _chooseFeeStudent() async {
+    final students = _visibleRecords('students');
+    final profile = _activeProfile();
+    final allowedStudentIds = <String>{};
+
+    if (_role == 'STUDENT' && profile['id'] is String) {
+      allowedStudentIds.add(profile['id'] as String);
+    } else if (_role == 'PARENT') {
+      final linkedStudents = profile['linkedStudents'];
+      if (linkedStudents is List) {
+        for (final linked in linkedStudents.whereType<Map>()) {
+          final id = linked['studentId'];
+          if (id is String) allowedStudentIds.add(id);
+        }
+      }
+    }
+
+    final eligible = allowedStudentIds.isEmpty
+        ? students
+        : students
+              .where((student) => allowedStudentIds.contains(student['id']))
+              .toList();
+    if (eligible.isEmpty) return null;
+    if (eligible.length == 1) return eligible.first;
+
+    return showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text(
+              'Choose student',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 10),
+            ...eligible.map(
+              (student) => ListTile(
+                leading: const CircleAvatar(child: Icon(Icons.school_outlined)),
+                title: Text(student['fullName'] as String? ?? 'Student'),
+                subtitle: Text(student['enrollmentNumber'] as String? ?? ''),
+                onTap: () => Navigator.pop(context, student),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _launchExam(Map<String, dynamic> exam) async {
+    final questions = (exam['questions'] as List? ?? [])
+        .whereType<Map>()
+        .map((value) => Map<String, dynamic>.from(value))
+        .toList();
+    if (questions.isEmpty) {
+      _showMessage('This exam does not have any questions yet.');
+      return;
+    }
+    final answers = await Navigator.of(context).push<Map<String, String>>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (context) =>
+            _ExamRunnerScreen(exam: exam, questions: questions),
+      ),
+    );
+    if (answers == null) return;
+    try {
+      await HighStudyApiService.post('exams/submit', {
+        'examId': exam['id'],
+        'studentId': _activeProfile()['id'] ?? _user['id'],
+        'studentName': _activeProfile()['fullName'] ?? _user['name'],
+        'answers': answers,
+      });
+      await _refresh();
+      _showMessage('Exam submitted. Your result is available in performance.');
+    } catch (error) {
+      _showMessage('Could not submit the exam: $error');
+    }
+  }
+
+  Future<void> _openAiTutor() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (context) => _AiTutorSheet(
+        studentName:
+            _activeProfile()['fullName'] as String? ??
+            _user['name'] as String? ??
+            'Student',
+      ),
+    );
+  }
+
+  Future<void> _showAnnouncements() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * .75,
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Text(
+                'Institutional notices',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 12),
+              if ((_data['announcements'] ?? []).isEmpty)
+                _emptyState(
+                  'No active notices',
+                  'New notices will appear here.',
+                ),
+              ..._recordCards('announcements', _data['announcements'] ?? []),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmClearData() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear institute data?'),
+        content: const Text(
+          'This removes shared institute records for every signed-in user. This action cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Clear data'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await HighStudyApiService.post('db/clear', {});
+      await _refresh();
+      _showMessage('Institute data cleared.');
+    } catch (error) {
+      _showMessage('Could not clear institute data: $error');
+    }
+  }
+
+  Future<void> _showMessage(String message) async {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Map<String, dynamic> _activeProfile() {
+    final profiles = widget.account['profiles'];
+    if (profiles is List) {
+      for (final entry in profiles.whereType<Map>()) {
+        if (entry['role'] == _role && entry['profile'] is Map) {
+          return Map<String, dynamic>.from(entry['profile'] as Map);
+        }
+      }
+    }
+    return {};
+  }
+
+  String _profileSubtitle(Map<String, dynamic> profile) {
+    final course = profile['courseName'] ?? profile['specialization'];
+    final batch = profile['batchName'];
+    final branch = profile['branchName'];
+    return [
+      course,
+      batch,
+      branch,
+    ].where((value) => value is String && value.isNotEmpty).join(' • ');
+  }
+
+  String? _actionLabel(String tabId) {
+    if (tabId == 'attendance') return 'Mark';
+    if (tabId == 'materials' && _role == 'TEACHER') return 'Upload';
+    if (tabId == 'qna' && _role == 'STUDENT') return 'Ask';
+    if (tabId == 'ai' && _role == 'STUDENT') return 'Ask AI';
+    if (tabId == 'fees' || tabId == 'finance') return 'Record payment';
+    if (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN') {
+      return const {
+        'branches': 'Add',
+        'courses': 'Add',
+        'batches': 'Add',
+        'students': 'Admit',
+        'teachers': 'Add',
+      }[tabId];
+    }
+    if (_role == 'BRANCH_ADMIN') {
+      return const {'batches': 'Add', 'students': 'Admit'}[tabId];
+    }
+    if (_role == 'TEACHER') {
+      return const {
+        'batches': null,
+        'assignments': 'Create',
+        'exams': 'Create',
+      }[tabId];
+    }
+    return null;
+  }
+
+  String _dataKeyForTab(String id) => switch (id) {
+    'live' => 'timetable',
+    'mylearning' => 'materials',
+    'qna' => 'questions',
+    'performance' => 'attempts',
+    'audit' => 'audit',
+    'finance' => 'fees',
+    _ => id,
+  };
+
+  String _recordTitle(String key, Map<String, dynamic> record) {
+    final fields = switch (key) {
+      'branches' => ['name'],
+      'courses' => ['name'],
+      'batches' => ['name', 'batchName'],
+      'students' => ['fullName', 'studentName'],
+      'teachers' => ['fullName', 'name'],
+      'attendance' => ['studentName', 'date'],
+      'materials' => ['title'],
+      'assignments' => ['title'],
+      'submissions' => ['studentName', 'assignmentId'],
+      'exams' => ['title'],
+      'attempts' => ['examTitle'],
+      'fees' => ['receiptNumber', 'studentName'],
+      'announcements' => ['title'],
+      'audit' => ['action'],
+      'timetable' => ['subjectName', 'dayOfWeek'],
+      'questions' => ['questionText'],
+      _ => ['name', 'title', 'id'],
+    };
+    for (final field in fields) {
+      final value = record[field];
+      if (value is String && value.isNotEmpty) return value;
+    }
+    return key == 'questions' ? 'Student question' : _sectionName(key);
+  }
+
+  String _recordSubtitle(String key, Map<String, dynamic> record) {
+    final fields = switch (key) {
+      'branches' => ['city', 'code', 'totalStudents'],
+      'courses' => ['targetExam', 'durationMonths'],
+      'batches' => ['courseName', 'timing'],
+      'students' => ['batchName', 'enrollmentNumber'],
+      'teachers' => ['specialization', 'branchName'],
+      'attendance' => ['status', 'batchName'],
+      'materials' => ['subjectName', 'type'],
+      'assignments' => ['subjectName', 'dueDate'],
+      'submissions' => ['submittedAt', 'status'],
+      'exams' => ['status', 'durationMinutes'],
+      'attempts' => ['submittedAt', 'percentage'],
+      'fees' => ['paymentDate', 'amount'],
+      'announcements' => ['publishedAt', 'priority'],
+      'audit' => ['actorName', 'timestamp'],
+      'timetable' => ['dayOfWeek', 'startTime', 'teacherName'],
+      'questions' => ['teacherName', 'subjectName'],
+      _ => ['description'],
+    };
+    return fields
+        .map((field) => record[field])
+        .where((value) => value != null && value.toString().isNotEmpty)
+        .map(_formatValue)
+        .join(' • ');
+  }
+
+  IconData _iconForData(String key) => switch (key) {
+    'branches' => Icons.apartment_outlined,
+    'courses' => Icons.menu_book_outlined,
+    'batches' => Icons.groups_outlined,
+    'students' => Icons.school_outlined,
+    'teachers' => Icons.co_present_outlined,
+    'attendance' => Icons.event_available_outlined,
+    'materials' => Icons.folder_open_outlined,
+    'assignments' || 'submissions' => Icons.assignment_outlined,
+    'exams' || 'attempts' => Icons.quiz_outlined,
+    'fees' => Icons.payments_outlined,
+    'announcements' => Icons.campaign_outlined,
+    'audit' => Icons.receipt_long_outlined,
+    'timetable' => Icons.calendar_month_outlined,
+    'questions' => Icons.forum_outlined,
+    _ => Icons.article_outlined,
+  };
+
+  String _sectionName(String key) => switch (key) {
+    'branches' => 'Branches',
+    'courses' => 'Courses & curriculum',
+    'batches' => 'Batches',
+    'students' => 'Students',
+    'teachers' => 'Teachers',
+    'attendance' => 'Attendance',
+    'materials' => 'Study materials',
+    'assignments' => 'Assignments',
+    'submissions' => 'Submissions',
+    'exams' => 'Examinations',
+    'attempts' => 'Exam results',
+    'fees' => 'Fee records',
+    'announcements' => 'Announcements',
+    'audit' => 'Security & audit logs',
+    'timetable' => 'Timetable',
+    'questions' => 'Teacher Q&A',
+    _ => _humanize(key),
+  };
+
+  String _humanize(String value) => value
+      .replaceAllMapped(RegExp(r'([A-Z])'), (match) => ' ${match[1]}')
+      .replaceAll('_', ' ')
+      .split(' ')
+      .where((part) => part.isNotEmpty)
+      .map((part) => '${part[0].toUpperCase()}${part.substring(1)}')
+      .join(' ');
+
+  String _formatValue(Object? value) {
+    if (value is Map || value is List) return value.toString();
+    if (value is num && value.abs() >= 10000) return _currency(value);
+    return value?.toString() ?? '—';
+  }
+
+  String _currency(Object? value) {
+    final amount = _number(value);
+    return '₹${amount.toStringAsFixed(0)}';
+  }
+
+  double _number(Object? value) => value is num
+      ? value.toDouble()
+      : double.tryParse(value?.toString() ?? '') ?? 0;
+
+  static Map<String, dynamic> _asMap(Object? value) {
+    if (value is Map<String, dynamic>) return value;
+    if (value is Map) return Map<String, dynamic>.from(value);
+    return {};
+  }
+}
+
+List<_WorkspaceTab> _tabsForRole(String role) {
+  switch (role) {
+    case 'SUPER_ADMIN':
+    case 'INSTITUTE_ADMIN':
+      return const [
+        _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+        _WorkspaceTab('branches', 'Branches', Icons.apartment_outlined),
+        _WorkspaceTab('courses', 'Courses', Icons.menu_book_outlined),
+        _WorkspaceTab('batches', 'Batches', Icons.calendar_month_outlined),
+        _WorkspaceTab('students', 'Students', Icons.school_outlined),
+        _WorkspaceTab('teachers', 'Teachers', Icons.co_present_outlined),
+        _WorkspaceTab('finance', 'Finance', Icons.payments_outlined),
+        _WorkspaceTab('audit', 'Audit logs', Icons.receipt_long_outlined),
+      ];
+    case 'BRANCH_ADMIN':
+      return const [
+        _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+        _WorkspaceTab('batches', 'Batches', Icons.calendar_month_outlined),
+        _WorkspaceTab('students', 'Students', Icons.school_outlined),
+        _WorkspaceTab(
+          'attendance',
+          'Attendance',
+          Icons.event_available_outlined,
+        ),
+        _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+      ];
+    case 'TEACHER':
+      return const [
+        _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+        _WorkspaceTab('batches', 'My batches', Icons.groups_outlined),
+        _WorkspaceTab(
+          'attendance',
+          'Attendance',
+          Icons.event_available_outlined,
+        ),
+        _WorkspaceTab('materials', 'Materials', Icons.folder_open_outlined),
+        _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),
+        _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
+        _WorkspaceTab('qna', 'Student Q&A', Icons.forum_outlined),
+      ];
+    case 'STUDENT':
+      return const [
+        _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+        _WorkspaceTab('mylearning', 'My learning', Icons.menu_book_outlined),
+        _WorkspaceTab('live', 'Live & schedule', Icons.calendar_month_outlined),
+        _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
+        _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),
+        _WorkspaceTab('qna', 'Ask a teacher', Icons.forum_outlined),
+        _WorkspaceTab('ai', 'AI tutor', Icons.auto_awesome_outlined),
+        _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+      ];
+    case 'PARENT':
+      return const [
+        _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+        _WorkspaceTab(
+          'attendance',
+          'Attendance',
+          Icons.event_available_outlined,
+        ),
+        _WorkspaceTab('performance', 'Performance', Icons.bar_chart_outlined),
+        _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+      ];
+    default:
+      return const [
+        _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+      ];
+  }
+}
+
+String _roleLabel(String role) => switch (role) {
+  'SUPER_ADMIN' => 'Super Admin',
+  'INSTITUTE_ADMIN' => 'Institute Admin',
+  'BRANCH_ADMIN' => 'Branch Admin',
+  'TEACHER' => 'Teacher workspace',
+  'STUDENT' => 'Student workspace',
+  'PARENT' => 'Parent workspace',
+  _ => 'Workspace',
+};
+
+class _WorkspaceTab {
+  const _WorkspaceTab(this.id, this.label, this.icon);
+
+  final String id;
+  final String label;
+  final IconData icon;
+}
+
+class _MetricValue {
+  const _MetricValue(this.label, this.value, this.icon);
+
+  final String label;
+  final String value;
+  final IconData icon;
+}
+
+class _FormField {
+  const _FormField(
+    this.key,
+    this.label, {
+    this.initial = '',
+    this.required = true,
+    this.number = false,
+    this.secret = false,
+  });
+
+  final String key;
+  final String label;
+  final String initial;
+  final bool required;
+  final bool number;
+  final bool secret;
+}
+
+class _RecordFormSheet extends StatefulWidget {
+  const _RecordFormSheet({required this.title, required this.fields});
+
+  final String title;
+  final List<_FormField> fields;
+
+  @override
+  State<_RecordFormSheet> createState() => _RecordFormSheetState();
+}
+
+class _RecordFormSheetState extends State<_RecordFormSheet> {
+  final _formKey = GlobalKey<FormState>();
+  late final Map<String, TextEditingController> _controllers = {
+    for (final field in widget.fields)
+      field.key: TextEditingController(text: field.initial),
+  };
+
+  @override
+  void dispose() {
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: Padding(
+      padding: EdgeInsets.fromLTRB(
+        20,
+        8,
+        20,
+        MediaQuery.viewInsetsOf(context).bottom + 20,
+      ),
+      child: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                widget.title,
+                style: Theme.of(
+                  context,
+                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  children: widget.fields
+                      .map(
+                        (field) => Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: TextFormField(
+                            controller: _controllers[field.key],
+                            obscureText: field.secret,
+                            keyboardType: field.number
+                                ? const TextInputType.numberWithOptions(
+                                    decimal: true,
+                                  )
+                                : TextInputType.text,
+                            minLines: field.label.length > 30 ? 2 : 1,
+                            maxLines: field.label.length > 30 ? 4 : 1,
+                            decoration: InputDecoration(
+                              labelText: field.label,
+                              border: const OutlineInputBorder(),
+                            ),
+                            validator: (value) {
+                              if (field.required &&
+                                  (value == null || value.trim().isEmpty)) {
+                                return 'Required';
+                              }
+                              if (field.number &&
+                                  value != null &&
+                                  value.trim().isNotEmpty &&
+                                  num.tryParse(value.trim()) == null) {
+                                return 'Enter a number';
+                              }
+                              return null;
+                            },
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () {
+                    if (!_formKey.currentState!.validate()) return;
+                    Navigator.pop(context, {
+                      for (final entry in _controllers.entries)
+                        entry.key: entry.value.text,
+                    });
+                  },
+                  child: const Text('Save'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _ExamRunnerScreen extends StatefulWidget {
+  const _ExamRunnerScreen({required this.exam, required this.questions});
+
+  final Map<String, dynamic> exam;
+  final List<Map<String, dynamic>> questions;
+
+  @override
+  State<_ExamRunnerScreen> createState() => _ExamRunnerScreenState();
+}
+
+class _ExamRunnerScreenState extends State<_ExamRunnerScreen> {
+  final Map<String, String> _answers = {};
+  int _currentIndex = 0;
+  late int _secondsRemaining;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    final duration = widget.exam['durationMinutes'];
+    _secondsRemaining = (duration is num ? duration.toInt() : 45) * 60;
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+      } else if (_secondsRemaining <= 1) {
+        timer.cancel();
+        Navigator.pop(context, _answers);
+      } else {
+        setState(() => _secondsRemaining--);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final question = widget.questions[_currentIndex];
+    final options = (question['options'] as List? ?? [])
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList();
+    final questionId = question['id'] as String? ?? 'question-$_currentIndex';
+    final isLast = _currentIndex == widget.questions.length - 1;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.exam['title'] as String? ?? 'Online exam'),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Center(
+              child: Text(
+                '${(_secondsRemaining ~/ 60).toString().padLeft(2, '0')}:'
+                '${(_secondsRemaining % 60).toString().padLeft(2, '0')}',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          LinearProgressIndicator(
+            value: (_currentIndex + 1) / widget.questions.length,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Question ${_currentIndex + 1} of ${widget.questions.length}',
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
+          const SizedBox(height: 14),
+          Text(
+            question['questionText'] as String? ?? 'Question',
+            style: Theme.of(
+              context,
+            ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 18),
+          RadioGroup<String>(
+            groupValue: _answers[questionId],
+            onChanged: (value) {
+              if (value != null) {
+                setState(() => _answers[questionId] = value);
+              }
+            },
+            child: Column(
+              children: options
+                  .map(
+                    (option) => Card(
+                      child: RadioListTile<String>(
+                        value: option['id'] as String? ?? '',
+                        title: Text(option['optionText'] as String? ?? ''),
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
+          const SizedBox(height: 18),
+          Row(
+            children: [
+              if (_currentIndex > 0)
+                OutlinedButton(
+                  onPressed: () => setState(() => _currentIndex--),
+                  child: const Text('Previous'),
+                ),
+              const Spacer(),
+              FilledButton(
+                onPressed: () {
+                  if (isLast) {
+                    Navigator.pop(context, _answers);
+                  } else {
+                    setState(() => _currentIndex++);
+                  }
+                },
+                child: Text(isLast ? 'Submit exam' : 'Next'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AiTutorSheet extends StatefulWidget {
+  const _AiTutorSheet({required this.studentName});
+
+  final String studentName;
+
+  @override
+  State<_AiTutorSheet> createState() => _AiTutorSheetState();
+}
+
+class _AiTutorSheetState extends State<_AiTutorSheet> {
+  final _controller = TextEditingController();
+  final List<Map<String, String>> _messages = [];
+  String _subject = 'Physics & Mathematics';
+  bool _isSending = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    final text = _controller.text.trim();
+    if (text.isEmpty || _isSending) return;
+    setState(() {
+      _messages.add({'sender': 'student', 'text': text});
+      _controller.clear();
+      _isSending = true;
+    });
+    try {
+      final response = await HighStudyApiService.post('ai/ask', {
+        'message': text,
+        'subject': _subject,
+        'studentName': widget.studentName,
+      });
+      if (response is! Map) {
+        throw const HighStudyApiException(
+          'The tutor returned an invalid response.',
+        );
+      }
+      if (mounted) {
+        setState(() {
+          _messages.add({
+            'sender': 'ai',
+            'text': response['text'] as String? ?? 'No answer was returned.',
+          });
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _messages.add({
+            'sender': 'error',
+            'text': 'Could not get an answer: $error',
+          });
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _isSending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: SizedBox(
+      height: MediaQuery.sizeOf(context).height * .84,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: [
+                const Icon(Icons.auto_awesome_rounded),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'AI Tutor',
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                ),
+                DropdownButton<String>(
+                  value: _subject,
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'Physics & Mathematics',
+                      child: Text('Physics'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'Chemistry',
+                      child: Text('Chemistry'),
+                    ),
+                    DropdownMenuItem(value: 'Biology', child: Text('Biology')),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setState(() => _subject = value);
+                  },
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: _messages.isEmpty
+                ? const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(28),
+                      child: Text(
+                        'Ask a question to get a step-by-step explanation and exam tip.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: _messages.length,
+                    itemBuilder: (context, index) {
+                      final message = _messages[index];
+                      final isStudent = message['sender'] == 'student';
+                      return Align(
+                        alignment: isStudent
+                            ? Alignment.centerRight
+                            : Alignment.centerLeft,
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 360),
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: message['sender'] == 'error'
+                                ? Theme.of(context).colorScheme.errorContainer
+                                : isStudent
+                                ? Theme.of(context).colorScheme.primaryContainer
+                                : Theme.of(
+                                    context,
+                                  ).colorScheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Text(message['text'] ?? ''),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          if (_isSending) const LinearProgressIndicator(),
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              12,
+              10,
+              12,
+              MediaQuery.viewInsetsOf(context).bottom + 12,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _controller,
+                    minLines: 1,
+                    maxLines: 4,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _send(),
+                    decoration: const InputDecoration(
+                      hintText: 'Ask your question...',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  onPressed: _isSending ? null : _send,
+                  icon: const Icon(Icons.send_rounded),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}

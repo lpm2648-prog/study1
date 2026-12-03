@@ -1,0 +1,6 @@
+{
+  "name": "BIOLOGY by Amit Kumar",
+  "description": "Biology learning portal with student management, course materials, exams, and academic support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

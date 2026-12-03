@@ -1,0 +1,13 @@
+{
+  "name": "@highstudy/web",
+  "version": "1.0.0",
+  "description": "HighStudy Web Application with Next.js/React App Router and Tailwind CSS v4",
+  "private": true,
+  "dependencies": {
+    "@highstudy/shared-types": "file:../../packages/shared-types",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1"
+  }
+}
