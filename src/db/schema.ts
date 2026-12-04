@@ -4,7 +4,17 @@
  */
 
 import { pgTable, text, serial, integer, doublePrecision, boolean, timestamp, jsonb } from 'drizzle-orm/pg-core';
-
+//  Super Admin Credentials (PostgreSQL Authentication)
+export const superAdminCredentials = pgTable('super_admin_credentials', {
+  id: text('id').primaryKey(),
+  loginId: text('login_id').notNull().unique(),
+  passwordSalt: text('password_salt').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  name: text('name').notNull().default('Super Admin'),
+  email: text('email').notNull().default('admin@highstudy.com'),
+  phone: text('phone').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
 // 1. Central Institute
 export const institutes = pgTable('institutes', {
   id: text('id').primaryKey(),

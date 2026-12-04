@@ -32,7 +32,7 @@ import type { Course, FeeComponent, StudyMaterial, Assignment } from '@highstudy
 
 interface StudentDashboardProps {
   activeTab?: string;
-  onLaunchExam: () => void;
+  onLaunchExam: (examId: string) => void;
   onOpenAiTutor: () => void;
 }
 
@@ -95,15 +95,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     );
   }
 
-  const exam = exams.find((item) => item.batchIds.length === 0 || item.batchIds.includes(student.batchId)) || {
-    id: 'exam-001',
-    title: 'All-India NEET Grand Diagnostic Mock Assessment 04',
-    type: 'MOCK_TEST',
-    durationMinutes: 45,
-    totalMarks: 16,
-  };
-
-  const latestAttempt = examAttempts[0] || null;
+  const exam = exams.find((item) => {
+    if (item.status === 'COMPLETED') return false;
+    if (item.batchIds.includes(student.batchId) || item.batchNames.includes(student.batchName)) return true;
+    return item.batchIds.length === 0 &&
+      (item.batchNames.length === 0 || item.batchNames.includes('All Batches'));
+  }) || null;
+  const studentExamAttempts = examAttempts.filter((attempt) => attempt.studentId === student.id);
+  const latestAttempt = exam
+    ? studentExamAttempts.find((attempt) => attempt.examId === exam.id) || null
+    : null;
   const courseFeeBreakdown: FeeComponent[] = studentCourse
     ? [{ label: 'Tuition', amount: studentCourse.totalFee }, ...(studentCourse.additionalFees || [])]
     : [];
@@ -188,13 +189,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </p>
 
           <div className="pt-3 flex flex-wrap items-center gap-3">
-            <button
-              onClick={onLaunchExam}
-              className="px-4 py-2 text-xs font-semibold text-slate-900 bg-white hover:bg-slate-100 rounded-lg shadow-xs transition-colors flex items-center gap-1.5"
-            >
-              <Award className="w-3.5 h-3.5 text-blue-600" />
-              <span>{latestAttempt ? 'Retake Grand Diagnostic Test' : 'Launch Online Test'}</span>
-            </button>
+            {exam && (
+              <button
+                onClick={() => onLaunchExam(exam.id)}
+                className="px-4 py-2 text-xs font-semibold text-slate-900 bg-white hover:bg-slate-100 rounded-lg shadow-xs transition-colors flex items-center gap-1.5"
+              >
+                <Award className="w-3.5 h-3.5 text-blue-600" />
+                <span>{latestAttempt ? 'Retake Assessment' : 'Launch Online Test'}</span>
+              </button>
+            )}
 
             <button
               onClick={onOpenAiTutor}
@@ -344,48 +347,58 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       {/* TAB: EXAMS / ONLINE TESTS */}
       {(activeTab === 'overview' || activeTab === 'exams') && (
         <div className="space-y-4">
-          <div className="p-5 rounded-xl bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 flex flex-col md:flex-row items-center justify-between gap-4">
-            <div className="space-y-1 text-center md:text-left">
-              <div className="flex items-center justify-center md:justify-start gap-2 text-xs font-bold text-blue-600 dark:text-blue-400">
-                <span>{exam.type.replace('_', ' ')}</span>
-                <span aria-hidden="true">·</span>
-                <span>Timed Assessment with Negative Marking</span>
-              </div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">{exam.title}</h3>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Duration: {exam.durationMinutes} mins · Total Marks: {exam.totalMarks} · Auto-evaluated instantly on submission
-              </p>
-            </div>
-
-            <div className="flex items-center gap-3">
-              {latestAttempt && (
-                <div className="text-right text-xs">
-                  <div className="font-mono font-bold text-emerald-600 tabular-nums">
-                    Score: {latestAttempt.score} / {latestAttempt.totalMarks} ({latestAttempt.accuracy}% accuracy)
-                  </div>
-                  <div className="text-[11px] text-slate-500">Cohort Rank #{latestAttempt.rank}</div>
+          {exam ? (
+            <div className="p-5 rounded-xl bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 flex flex-col md:flex-row items-center justify-between gap-4">
+              <div className="space-y-1 text-center md:text-left">
+                <div className="flex items-center justify-center md:justify-start gap-2 text-xs font-bold text-blue-600 dark:text-blue-400">
+                  <span>{exam.type.replace(/_/g, ' ')}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {exam.questions.some((question) => question.negativeMarks > 0)
+                      ? 'Timed Assessment with Negative Marking'
+                      : 'Timed Assessment'}
+                  </span>
                 </div>
-              )}
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">{exam.title}</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Duration: {exam.durationMinutes} mins · Total Marks: {exam.totalMarks} · Auto-evaluated instantly on submission
+                </p>
+              </div>
 
-              <button
-                onClick={onLaunchExam}
-                className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors whitespace-nowrap"
-              >
-                {latestAttempt ? 'Retake Assessment' : 'Take Online Test'}
-              </button>
+              <div className="flex items-center gap-3">
+                {latestAttempt && (
+                  <div className="text-right text-xs">
+                    <div className="font-mono font-bold text-emerald-600 tabular-nums">
+                      Score: {latestAttempt.score} / {latestAttempt.totalMarks} ({latestAttempt.accuracy}% accuracy)
+                    </div>
+                    <div className="text-[11px] text-slate-500">Cohort Rank #{latestAttempt.rank}</div>
+                  </div>
+                )}
+
+                <button
+                  onClick={() => onLaunchExam(exam.id)}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors whitespace-nowrap"
+                >
+                  {latestAttempt ? 'Retake Assessment' : 'Take Online Test'}
+                </button>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-5 rounded-xl border border-dashed border-slate-200 bg-white text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900">
+              No assessments are assigned to your batch yet. Your teacher’s assessment will appear here.
+            </div>
+          )}
 
           {activeTab === 'exams' && (
             <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">Previous Assessment Performance</h3>
-              {examAttempts.length === 0 ? (
+              {studentExamAttempts.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
                   No exam attempts recorded yet. Click &quot;Take Online Test&quot; above to start.
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {examAttempts.map((attempt) => (
+                  {studentExamAttempts.map((attempt) => (
                     <div
                       key={attempt.id}
                       className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
@@ -406,7 +419,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                         </div>
 
                         <button
-                          onClick={onLaunchExam}
+                          onClick={() => onLaunchExam(attempt.examId)}
                           className="px-3 py-1.5 text-xs font-semibold text-blue-600 border border-blue-200 dark:border-blue-800 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-950/40"
                         >
                           Retake

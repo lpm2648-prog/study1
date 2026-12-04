@@ -254,6 +254,101 @@ const getResponseError = (payload: unknown, fallback: string): string => {
     : fallback;
 };
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const normalizeExamination = (value: unknown): Examination => {
+  if (!isRecord(value)) throw new Error('The server returned invalid examination data.');
+  const stringField = (field: string): string => {
+    const fieldValue = value[field];
+    if (typeof fieldValue !== 'string') {
+      throw new Error(`The server returned an examination without ${field}.`);
+    }
+    return fieldValue;
+  };
+  const numberField = (field: string): number => {
+    const fieldValue = value[field];
+    if (typeof fieldValue !== 'number' || !Number.isFinite(fieldValue)) {
+      throw new Error(`The server returned an examination with invalid ${field}.`);
+    }
+    return fieldValue;
+  };
+  const questions = value.questions;
+  if (!Array.isArray(questions)) {
+    throw new Error('The server returned an examination without questions.');
+  }
+  const normalizedQuestions = questions.map((question): Examination['questions'][number] => {
+    if (!isRecord(question) || !Array.isArray(question.options)) {
+      throw new Error('The server returned invalid examination questions.');
+    }
+    const options = question.options.map((option) => {
+      if (!isRecord(option) || typeof option.id !== 'string' ||
+          typeof option.optionText !== 'string' || typeof option.isCorrect !== 'boolean') {
+        throw new Error('The server returned an invalid answer option.');
+      }
+      return { id: option.id, optionText: option.optionText, isCorrect: option.isCorrect };
+    });
+    const difficulty = question.difficulty;
+    if (difficulty !== 'EASY' && difficulty !== 'MEDIUM' && difficulty !== 'HARD') {
+      throw new Error('The server returned an invalid question difficulty.');
+    }
+    return {
+      id: typeof question.id === 'string' ? question.id : '',
+      subjectId: typeof question.subjectId === 'string' ? question.subjectId : '',
+      subjectName: typeof question.subjectName === 'string' ? question.subjectName : '',
+      questionText: typeof question.questionText === 'string' ? question.questionText : '',
+      options,
+      explanation: typeof question.explanation === 'string' ? question.explanation : '',
+      difficulty,
+      marks: typeof question.marks === 'number' ? question.marks : 0,
+      negativeMarks: typeof question.negativeMarks === 'number' ? question.negativeMarks : 0,
+    };
+  });
+  const status = value.status;
+  if (status !== 'SCHEDULED' && status !== 'LIVE' && status !== 'COMPLETED') {
+    throw new Error('The server returned an invalid examination status.');
+  }
+  const type = value.type;
+  if (type !== 'MOCK_TEST' && type !== 'UNIT_TEST' && type !== 'TERM_EXAM' && type !== 'PRACTICE') {
+    throw new Error('The server returned an invalid examination type.');
+  }
+  const batchNames = value.batchNames;
+  if (!Array.isArray(batchNames) || !batchNames.every((name) => typeof name === 'string')) {
+    throw new Error('The server returned invalid examination batch assignments.');
+  }
+  return {
+    id: stringField('id'),
+    title: stringField('title'),
+    courseId: typeof value.courseId === 'string' ? value.courseId : '',
+    courseName: stringField('courseName'),
+    batchIds: Array.isArray(value.batchIds) && value.batchIds.every((id) => typeof id === 'string')
+      ? value.batchIds
+      : [],
+    batchNames,
+    totalQuestions: numberField('totalQuestions'),
+    totalMarks: numberField('totalMarks'),
+    passingMarks: numberField('passingMarks'),
+    durationMinutes: numberField('durationMinutes'),
+    startsAt: stringField('startsAt'),
+    endsAt: stringField('endsAt'),
+    status,
+    type,
+    questions: normalizedQuestions,
+  };
+};
+
+const fetchExaminations = async (): Promise<Examination[]> => {
+  const response = await fetch('/api/exams');
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(getResponseError(payload, `Could not load examinations (HTTP ${response.status}).`));
+  }
+  if (!Array.isArray(payload)) {
+    throw new Error('The server returned invalid examination data.');
+  }
+  return payload.map(normalizeExamination);
+};
+
 const isQuestionTeacherOption = (value: unknown): value is QuestionTeacherOption =>
   typeof value === 'object' && value !== null &&
   'userId' in value && typeof value.userId === 'string' &&
@@ -457,16 +552,26 @@ export const HighStudyProvider: React.FC<{
 
   const refreshData = useCallback(async () => {
     setIsLoading(true);
-    const stored = mergeAuthProfiles(readLocalData(), initialProfiles);
     try {
-      const shared = await getSharedMaterials();
-      const materials = !shared.initialized && stored.materials.length > 0
-        ? await saveSharedMaterials(stored.materials)
-        : shared.materials;
-      persistData({ ...stored, materials });
-    } catch (error) {
-      console.error("Failed to sync shared study materials; using this browser's saved copy:", error);
-      persistData(stored);
+      const stored = mergeAuthProfiles(readLocalData(), initialProfiles);
+      let materials = stored.materials;
+      let exams = stored.exams;
+      try {
+        const shared = await getSharedMaterials();
+        materials = !shared.initialized && stored.materials.length > 0
+          ? await saveSharedMaterials(stored.materials)
+          : shared.materials;
+      } catch (error) {
+        console.error("Failed to sync shared study materials; using this browser's saved copy:", error);
+      }
+      try {
+        const sharedExams = await fetchExaminations();
+        const sharedExamIds = new Set(sharedExams.map((exam) => exam.id));
+        exams = [...sharedExams, ...stored.exams.filter((exam) => !sharedExamIds.has(exam.id))];
+      } catch (error) {
+        console.error("Failed to sync examinations; using this browser's saved copy:", error);
+      }
+      persistData({ ...stored, materials, exams });
     } finally {
       setIsLoading(false);
     }
@@ -1089,24 +1194,23 @@ export const HighStudyProvider: React.FC<{
   };
 
   const createExam = async (examData: any) => {
-    const exam: Examination = {
-      id: createId('exam'),
-      title: examData.title,
-      classLevel: examData.classLevel,
-      courseId: examData.courseId,
-      courseName: examData.courseName,
-      batchIds: examData.batchIds ?? [],
-      batchNames: examData.batchNames ?? [],
-      totalQuestions: examData.totalQuestions,
-      totalMarks: examData.totalMarks,
-      passingMarks: examData.passingMarks,
-      durationMinutes: examData.durationMinutes,
-      startsAt: examData.startsAt,
-      endsAt: examData.endsAt,
-      status: examData.status ?? 'SCHEDULED',
-      type: examData.type ?? 'MOCK_TEST',
-      questions: examData.questions ?? [],
-    };
+    const response = await fetch('/api/exams', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(examData),
+    });
+    const payload: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(getResponseError(payload, `Could not publish assessment (HTTP ${response.status}).`));
+    }
+    if (!isRecord(payload) || typeof payload.id !== 'string') {
+      throw new Error('The server returned invalid saved examination data.');
+    }
+    const exam = normalizeExamination({
+      ...examData,
+      ...payload,
+      questions: examData.questions,
+    });
     updateCollection('exams', (exams) => [exam, ...exams]);
   };
 

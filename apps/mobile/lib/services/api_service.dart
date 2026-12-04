@@ -12,7 +12,7 @@ class HighStudyApiService {
   static const _apiUrlStorageKey = 'highstudy.api_url';
   static const _defaultBaseUrl = String.fromEnvironment(
     'HIGHSTUDY_API_URL',
-    defaultValue: 'http://10.0.2.2:3000/api',
+    defaultValue: 'https://study1-yav7.onrender.com/api',
   );
   static String baseUrl = _defaultBaseUrl;
 
@@ -35,8 +35,9 @@ class HighStudyApiService {
         'Enter a valid server URL, such as http://192.168.1.20:3000/api.',
       );
     }
-    final path =
-        parsed.path.endsWith('/api') ? parsed.path : '${parsed.path}/api';
+    final path = parsed.path.endsWith('/api')
+        ? parsed.path
+        : '${parsed.path}/api';
     baseUrl = parsed.replace(path: path).toString();
     await _storage.write(key: _apiUrlStorageKey, value: baseUrl);
   }
@@ -179,6 +180,11 @@ class HighStudyApiService {
     try {
       payload = response.body.isEmpty ? null : jsonDecode(response.body);
     } on FormatException {
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        throw const HighStudyApiException(
+          'The server returned a web page instead of API data. Check the API URL and backend deployment.',
+        );
+      }
       payload = null;
     }
 

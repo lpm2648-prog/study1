@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
+import '../services/fee_pdf_service.dart';
+import '../widgets/learning_space_components.dart';
 
 class MobileWorkspaceScreen extends StatefulWidget {
   const MobileWorkspaceScreen({
@@ -49,8 +51,10 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
   Map<String, String> _loadErrors = {};
   bool _isLoading = true;
   bool _isRefreshing = false;
+  String _searchQuery = '';
 
   List<_WorkspaceTab> get _tabs => _tabsForRole(_role);
+  List<_WorkspaceTab> get _primaryTabs => _primaryTabsForRole(_role);
 
   @override
   void initState() {
@@ -232,9 +236,57 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
       });
     }
 
-    final endpoints = Map<String, String>.from(_dataPaths);
-    if (_role != 'STUDENT') endpoints.remove('questionTeachers');
-    if (_role != 'STUDENT' && _role != 'TEACHER') endpoints.remove('questions');
+    final requiredKeys = switch (_role) {
+      'SUPER_ADMIN' => {
+        'branches',
+        'courses',
+        'batches',
+        'students',
+        'teachers',
+        'fees',
+        'announcements',
+        'audit',
+      },
+      'TEACHER' => {
+        'batches',
+        'students',
+        'attendance',
+        'materials',
+        'assignments',
+        'submissions',
+        'exams',
+        'announcements',
+        'questions',
+      },
+      'STUDENT' => {
+        'courses',
+        'batches',
+        'students',
+        'materials',
+        'assignments',
+        'exams',
+        'attempts',
+        'fees',
+        'announcements',
+        'timetable',
+        'questionTeachers',
+        'questions',
+      },
+      'PARENT' => {
+        'courses',
+        'students',
+        'assignments',
+        'exams',
+        'attempts',
+        'attendance',
+        'fees',
+        'announcements',
+      },
+      _ => _dataPaths.keys.toSet(),
+    };
+    final endpoints = Map.fromEntries(
+      _dataPaths.entries.where((entry) => requiredKeys.contains(entry.key)),
+    );
 
     final results = await Future.wait(
       endpoints.entries.map((entry) async {
@@ -273,108 +325,182 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     });
   }
 
+  Future<void> _showMoreTabs(
+    TabController controller,
+    List<_WorkspaceTab> tabs,
+  ) async {
+    final primaryIds = _primaryTabs.map((tab) => tab.id).toSet();
+    final additionalTabs = tabs
+        .where((tab) => !primaryIds.contains(tab.id))
+        .toList();
+    final selectedTab = await showModalBottomSheet<_WorkspaceTab>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+              child: Text(
+                'More from your workspace',
+                style: Theme.of(
+                  context,
+                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+              ),
+            ),
+            for (final tab in additionalTabs)
+              ListTile(
+                leading: Icon(tab.icon),
+                title: Text(tab.label),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.pop(context, tab),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (selectedTab == null) return;
+    final index = tabs.indexWhere((tab) => tab.id == selectedTab.id);
+    if (index >= 0) controller.animateTo(index);
+  }
+
   @override
   Widget build(BuildContext context) {
     final tabs = _tabs;
     return DefaultTabController(
       length: tabs.length,
       child: Builder(
-        builder: (context) => Scaffold(
-          appBar: AppBar(
-            titleSpacing: 4,
-            title: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Mission Carrier',
-                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
-                ),
-                Text(
-                  _roleLabel(_role),
-                  style: Theme.of(context).textTheme.labelSmall,
-                ),
-              ],
-            ),
-            actions: [
-              if (_role == 'SUPER_ADMIN' ||
-                  _role == 'INSTITUTE_ADMIN' ||
-                  _role == 'BRANCH_ADMIN')
-                IconButton(
-                  tooltip: 'Create notice',
-                  onPressed: _createAnnouncement,
-                  icon: const Icon(Icons.add_alert_outlined),
-                ),
-              IconButton(
-                tooltip: 'Announcements',
-                onPressed: _showAnnouncements,
-                icon: Badge(
-                  isLabelVisible: (_data['announcements']?.isNotEmpty ?? false),
-                  child: const Icon(Icons.notifications_none_rounded),
-                ),
-              ),
-              IconButton(
-                tooltip: 'Refresh',
-                onPressed: _isRefreshing ? null : _refresh,
-                icon: _isRefreshing
-                    ? const SizedBox.square(
-                        dimension: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh_rounded),
-              ),
-              IconButton(
-                tooltip: 'Toggle theme',
-                onPressed: widget.onToggleTheme,
-                icon: const Icon(Icons.contrast_rounded),
-              ),
-              PopupMenuButton<String>(
-                tooltip: 'Account',
-                onSelected: (value) {
-                  if (value == 'signout') widget.onSignOut();
-                  if (value == 'reset') _confirmClearData();
-                },
-                itemBuilder: (context) => [
-                  PopupMenuItem<String>(
-                    enabled: false,
-                    child: Text(_user['name'] as String? ?? 'Account'),
+        builder: (context) {
+          final controller = DefaultTabController.of(context);
+          final activeTab = tabs[controller.index];
+          final selectedNavIndex = _primaryTabs.indexWhere(
+            (tab) => tab.id == activeTab.id,
+          );
+          return Scaffold(
+            appBar: AppBar(
+              titleSpacing: 4,
+              leading: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+                child: CircleAvatar(
+                  backgroundColor: Theme.of(context).colorScheme.primary,
+                  foregroundColor: Theme.of(context).colorScheme.onPrimary,
+                  child: Text(
+                    ((_user['name'] as String? ?? '').trim().isEmpty
+                            ? 'U'
+                            : (_user['name'] as String).trim().substring(0, 1))
+                        .toUpperCase(),
+                    style: const TextStyle(fontWeight: FontWeight.w800),
                   ),
-                  if (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN')
-                    const PopupMenuItem(
-                      value: 'reset',
-                      child: Text('Data controls'),
-                    ),
-                  const PopupMenuItem(
-                    value: 'signout',
-                    child: Text('Sign out'),
+                ),
+              ),
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Learning Space',
+                    style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+                  ),
+                  Text(
+                    _roleLabel(_role),
+                    style: Theme.of(context).textTheme.labelSmall,
                   ),
                 ],
               ),
-              const SizedBox(width: 4),
-            ],
-            bottom: PreferredSize(
-              preferredSize: const Size.fromHeight(48),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: TabBar(
-                  isScrollable: true,
-                  tabAlignment: TabAlignment.start,
-                  tabs: tabs.map((tab) => Tab(text: tab.label)).toList(),
+              actions: [
+                if (_role == 'SUPER_ADMIN' ||
+                    _role == 'INSTITUTE_ADMIN' ||
+                    _role == 'BRANCH_ADMIN')
+                  IconButton(
+                    tooltip: 'Create notice',
+                    onPressed: _createAnnouncement,
+                    icon: const Icon(Icons.add_alert_outlined),
+                  ),
+                IconButton(
+                  tooltip: 'Toggle appearance',
+                  onPressed: widget.onToggleTheme,
+                  icon: const Icon(Icons.contrast_rounded),
                 ),
-              ),
+                IconButton(
+                  tooltip: 'Refresh workspace',
+                  onPressed: _isRefreshing ? null : _refresh,
+                  icon: const Icon(Icons.refresh_rounded),
+                ),
+                IconButton(
+                  tooltip: 'Notifications',
+                  onPressed: _showAnnouncements,
+                  icon: Badge(
+                    isLabelVisible:
+                        (_data['announcements']?.isNotEmpty ?? false),
+                    child: const Icon(Icons.notifications_none_rounded),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'More workspace screens',
+                  onPressed: () => _showMoreTabs(controller, tabs),
+                  icon: const Icon(Icons.grid_view_rounded),
+                ),
+                PopupMenuButton<String>(
+                  tooltip: 'Account',
+                  onSelected: (value) {
+                    if (value == 'signout') widget.onSignOut();
+                    if (value == 'reset') _confirmClearData();
+                  },
+                  itemBuilder: (context) => [
+                    PopupMenuItem<String>(
+                      enabled: false,
+                      child: Text(_user['name'] as String? ?? 'Account'),
+                    ),
+                    if (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN')
+                      const PopupMenuItem(
+                        value: 'reset',
+                        child: Text('Data controls'),
+                      ),
+                    const PopupMenuItem(
+                      value: 'signout',
+                      child: Text('Sign out'),
+                    ),
+                  ],
+                ),
+                const SizedBox(width: 4),
+              ],
             ),
-          ),
-          body: _isLoading
-              ? const Center(child: CircularProgressIndicator())
-              : TabBarView(
-                  children: tabs.map((tab) => _buildTab(tab)).toList(),
-                ),
-        ),
+            body: _isLoading
+                ? const Center(child: CircularProgressIndicator())
+                : TabBarView(
+                    children: tabs.map((tab) => _buildTab(tab)).toList(),
+                  ),
+            bottomNavigationBar: NavigationBar(
+              selectedIndex: selectedNavIndex < 0 ? 0 : selectedNavIndex,
+              onDestinationSelected: (index) {
+                final selected = _primaryTabs[index];
+                final tabIndex = tabs.indexWhere(
+                  (tab) => tab.id == selected.id,
+                );
+                if (tabIndex >= 0) controller.animateTo(tabIndex);
+              },
+              destinations: _primaryTabs
+                  .map(
+                    (tab) => NavigationDestination(
+                      icon: Icon(tab.icon),
+                      selectedIcon: Icon(tab.icon),
+                      label: tab.label,
+                    ),
+                  )
+                  .toList(),
+            ),
+          );
+        },
       ),
     );
   }
 
   Widget _buildTab(_WorkspaceTab tab) {
     if (tab.id == 'overview') return _buildOverview();
+    if (tab.id == 'ai') return _buildAiTutorTab();
+    if (tab.id == 'profile') return _buildProfileTab();
+    if (tab.id == 'courses' && _role == 'STUDENT') return _buildCoursesTab();
 
     final dataKeys = switch (tab.id) {
       'live' => const ['timetable'],
@@ -398,7 +524,10 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
         children: [
           _tabHeader(tab),
-          if (tab.id == 'fees' || tab.id == 'finance') _feeSummary(),
+          if (tab.id == 'fees' || tab.id == 'finance') ...[
+            _feeSummary(),
+            ..._feeStatementActions(),
+          ],
           if (_loadErrors.containsKey(key)) _errorCard(key),
           if (dataKeys.length > 1)
             for (final dataKey in dataKeys) ...[
@@ -407,10 +536,28 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
               ..._recordCards(dataKey, _visibleRecords(dataKey)),
             ]
           else ...[
-            _tabHeader(tab),
-            if (records.isEmpty && !_loadErrors.containsKey(key))
-              _emptyState('Nothing here yet', 'New records will appear here.'),
-            ..._recordCards(key, records),
+            if (tab.id == 'exams' && _role == 'STUDENT') ...[
+              _sectionTitle('Teacher assessments'),
+              if (_studentAssessments().isEmpty &&
+                  !_loadErrors.containsKey('exams'))
+                _emptyState(
+                  'No assessments assigned',
+                  'Your teacher’s assessments for this batch will appear here.',
+                ),
+              ..._studentAssessments().map(_assessmentCard),
+              _sectionTitle('Recent results'),
+              ..._recordCards(
+                'attempts',
+                _visibleRecords('attempts').take(5).toList(),
+              ),
+            ] else ...[
+              if (records.isEmpty && !_loadErrors.containsKey(key))
+                _emptyState(
+                  'Nothing here yet',
+                  'New records will appear here.',
+                ),
+              ..._recordCards(key, records),
+            ],
           ],
         ],
       ),
@@ -454,6 +601,391 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     );
   }
 
+  Widget _buildAiTutorTab() {
+    final colors = Theme.of(context).colorScheme;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(22),
+            gradient: const LinearGradient(
+              colors: [Color(0xFF1D4ED8), Color(0xFF7C3AED)],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'AI Study Tutor',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    SizedBox(height: 6),
+                    Text(
+                      'Get instant explanations, practice prompts, and study guidance.',
+                      style: TextStyle(color: Color(0xFFE0E7FF), height: 1.4),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: const Icon(
+                  Icons.auto_awesome_rounded,
+                  color: Colors.white,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        FilledButton.icon(
+          onPressed: _openAiTutor,
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+          icon: const Icon(Icons.chat_rounded),
+          label: const Text('Start a new conversation'),
+        ),
+        const SizedBox(height: 18),
+        _sectionTitle('Study starters'),
+        for (final prompt in const [
+          ('Explain a difficult topic', Icons.school_outlined),
+          ('Create a quick revision plan', Icons.calendar_month_outlined),
+          ('Generate practice questions', Icons.quiz_outlined),
+          ('Help improve an answer', Icons.edit_note_outlined),
+        ])
+          Card(
+            margin: const EdgeInsets.only(bottom: 8),
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: colors.primaryContainer,
+                foregroundColor: colors.onPrimaryContainer,
+                child: Icon(prompt.$2),
+              ),
+              title: Text(prompt.$1),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: _openAiTutor,
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildCoursesTab() {
+    final profile = _activeProfile();
+    final profileCourseId = profile['courseId'];
+    final courses = _visibleRecords('courses').where((course) {
+      return profileCourseId == null || course['id'] == profileCourseId;
+    }).toList();
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+      children: [
+        Text(
+          'My Courses',
+          style: Theme.of(
+            context,
+          ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Your enrolled programs and course progress.',
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (courses.isEmpty && profile['courseName'] is String)
+          Card(
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+                foregroundColor: Theme.of(context).colorScheme.primary,
+                child: const Icon(Icons.menu_book_rounded),
+              ),
+              title: Text(profile['courseName'] as String),
+              subtitle: Text(
+                [
+                      profile['classLevel'],
+                      profile['batchName'],
+                      profile['branchName'],
+                    ]
+                    .whereType<String>()
+                    .where((value) => value.isNotEmpty)
+                    .join(' • '),
+              ),
+            ),
+          ),
+        if (courses.isEmpty && profile['courseName'] is! String)
+          _emptyState(
+            'No course enrolled',
+            'Your institute will show your courses here.',
+          ),
+        for (final course in courses)
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      CircleAvatar(
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.primaryContainer,
+                        foregroundColor: Theme.of(context).colorScheme.primary,
+                        child: const Icon(Icons.menu_book_rounded),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          course['name']?.toString() ??
+                              course['courseName']?.toString() ??
+                              'Course',
+                          style: Theme.of(context).textTheme.titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    [
+                          course['targetExam'],
+                          course['classLevel'],
+                          course['durationMonths'] == null
+                              ? null
+                              : '${course['durationMonths']} months',
+                        ]
+                        .whereType<String>()
+                        .where((value) => value.isNotEmpty)
+                        .join(' • '),
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  if (course['description'] is String &&
+                      (course['description'] as String).isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(course['description'] as String),
+                  ],
+                  const SizedBox(height: 14),
+                  LinearProgressIndicator(
+                    value: (_number(profile['overallScorePercent']) / 100)
+                        .clamp(0, 1)
+                        .toDouble(),
+                    minHeight: 6,
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Learning progress ${_number(profile['overallScorePercent']).toStringAsFixed(0)}%',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildProfileTab() {
+    final profile = _activeProfile();
+    final name = _user['name'] as String? ?? 'Learning Space member';
+    final email = _user['email'] as String? ?? '';
+    final colors = Theme.of(context).colorScheme;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            gradient: LinearGradient(
+              colors: [colors.primary, const Color(0xFF8278F2)],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+          ),
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 32,
+                backgroundColor: Colors.white.withValues(alpha: .18),
+                foregroundColor: Colors.white,
+                child: Text(
+                  name.trim().isEmpty ? 'U' : name.trim()[0].toUpperCase(),
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _roleLabel(_role),
+                      style: const TextStyle(color: Color(0xFFE7E5FF)),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        _sectionTitle('Personal information'),
+        Card(
+          child: Column(
+            children: [
+              _profileInfoTile(Icons.email_outlined, 'Email', email),
+              const Divider(height: 1, indent: 56),
+              _profileInfoTile(
+                Icons.phone_outlined,
+                'Phone',
+                _user['phone']?.toString() ?? 'Not provided',
+              ),
+              if (profile['courseName'] != null) ...[
+                const Divider(height: 1, indent: 56),
+                _profileInfoTile(
+                  Icons.menu_book_outlined,
+                  'Course',
+                  profile['courseName'].toString(),
+                ),
+              ],
+              if (profile['branchName'] != null) ...[
+                const Divider(height: 1, indent: 56),
+                _profileInfoTile(
+                  Icons.apartment_outlined,
+                  'Branch',
+                  profile['branchName'].toString(),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        _sectionTitle('Preferences and support'),
+        Card(
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.palette_outlined),
+                title: const Text('Appearance'),
+                subtitle: Text(
+                  Theme.of(context).brightness == Brightness.dark
+                      ? 'Dark mode'
+                      : 'Light mode',
+                ),
+                trailing: IconButton(
+                  tooltip: 'Toggle appearance',
+                  onPressed: widget.onToggleTheme,
+                  icon: const Icon(Icons.contrast_rounded),
+                ),
+              ),
+              const Divider(height: 1, indent: 56),
+              ListTile(
+                leading: const Icon(Icons.edit_note_rounded),
+                title: const Text('Profile setup'),
+                subtitle: const Text('Preview profile details and preferences'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => _ProfileSetupPreviewScreen(
+                      name: name,
+                      email: email,
+                      phone: _user['phone']?.toString() ?? '',
+                    ),
+                  ),
+                ),
+              ),
+              const Divider(height: 1, indent: 56),
+              ListTile(
+                leading: const Icon(Icons.support_agent_rounded),
+                title: const Text('Help & support'),
+                subtitle: const Text('Contact your institute administrator'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => showDialog<void>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    title: const Text('Learning Space support'),
+                    content: const Text(
+                      'For account, course, or payment support, please contact your institute administrator.',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('Close'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN') ...[
+          const SizedBox(height: 16),
+          OutlinedButton.icon(
+            onPressed: _confirmClearData,
+            icon: const Icon(Icons.storage_outlined),
+            label: const Text('Institute data controls'),
+          ),
+        ],
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: widget.onSignOut,
+          icon: const Icon(Icons.logout_rounded),
+          label: const Text('Sign out securely'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: colors.error,
+            minimumSize: const Size.fromHeight(52),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _profileInfoTile(IconData icon, String label, String value) =>
+      ListTile(
+        leading: Icon(icon),
+        title: Text(label, style: Theme.of(context).textTheme.labelSmall),
+        subtitle: Text(value.isEmpty ? 'Not provided' : value),
+      );
+
   Widget _buildOverview() {
     final profile = _activeProfile();
     final name = _user['name'] as String? ?? 'there';
@@ -470,8 +1002,11 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
             padding: const EdgeInsets.all(20),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(22),
-              gradient: const LinearGradient(
-                colors: [Color(0xFF0F172A), Color(0xFF1E3A8A)],
+              gradient: LinearGradient(
+                colors: [
+                  Theme.of(context).colorScheme.primary,
+                  const Color(0xFF8278F2),
+                ],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
               ),
@@ -520,6 +1055,84 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
             ),
           ),
           const SizedBox(height: 18),
+          TextField(
+            onChanged: (value) => setState(() => _searchQuery = value.trim()),
+            decoration: InputDecoration(
+              hintText: 'Search courses, lessons, assignments',
+              prefixIcon: const Icon(Icons.search_rounded),
+              suffixIcon: _searchQuery.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Clear search',
+                      onPressed: () => setState(() => _searchQuery = ''),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+            ),
+          ),
+          if (_searchQuery.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            _buildSearchResults(),
+          ],
+          if (_role == 'STUDENT' && _searchQuery.isEmpty) ...[
+            _sectionTitle('Learning progress'),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.trending_up_rounded),
+                        const SizedBox(width: 8),
+                        const Expanded(child: Text('Course progress')),
+                        Text(
+                          '${score.toStringAsFixed(0)}%',
+                          style: const TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    LinearProgressIndicator(
+                      value: (score / 100).clamp(0, 1).toDouble(),
+                      minHeight: 8,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '${profile['courseName'] ?? 'Your course'} · ${profile['batchName'] ?? 'Current batch'}',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            _sectionTitle('Continue learning'),
+            ..._recordCards(
+              'materials',
+              (_data['materials'] ?? []).take(2).toList(),
+            ),
+            if ((_data['materials'] ?? []).isEmpty &&
+                !_loadErrors.containsKey('materials'))
+              _emptyState(
+                'No study resources yet',
+                'Your teacher’s notes and lessons will appear here.',
+              ),
+            _sectionTitle("Today's timetable"),
+            ..._recordCards(
+              'timetable',
+              (_data['timetable'] ?? []).take(2).toList(),
+            ),
+            if ((_data['timetable'] ?? []).isEmpty &&
+                !_loadErrors.containsKey('timetable'))
+              _emptyState(
+                'No classes scheduled',
+                'Your institute has not added any upcoming classes.',
+              ),
+          ],
           if (_loadErrors.isNotEmpty)
             Card(
               color: Theme.of(context).colorScheme.errorContainer,
@@ -580,23 +1193,135 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
           if ((_data['announcements'] ?? []).isEmpty &&
               !_loadErrors.containsKey('announcements'))
             _emptyState('No announcements', 'There are no recent notices.'),
+          if (_role == 'SUPER_ADMIN') ...[
+            const SizedBox(height: 12),
+            _sectionTitle('Recent system operations'),
+            ..._recordCards('audit', _visibleRecords('audit').take(4).toList()),
+            if ((_data['audit'] ?? []).isEmpty &&
+                !_loadErrors.containsKey('audit'))
+              _emptyState(
+                'No recent operations',
+                'Audit entries will appear here.',
+              ),
+          ],
           const SizedBox(height: 12),
           if (_role == 'STUDENT' || _role == 'PARENT') ...[
             _sectionTitle('Upcoming assessments'),
-            ..._recordCards(
-              'exams',
-              (_data['exams'] ?? [])
-                  .where((exam) => exam['status'] != 'COMPLETED')
-                  .take(3)
-                  .toList(),
-            ),
+            if (_role == 'STUDENT') ...[
+              if (_studentAssessments().isEmpty &&
+                  !_loadErrors.containsKey('exams'))
+                _emptyState(
+                  'No assessments assigned',
+                  'Your teacher’s assessment will appear here when it is assigned to your batch.',
+                ),
+              ..._studentAssessments().take(3).map(_assessmentCard),
+            ] else
+              ..._recordCards(
+                'exams',
+                (_data['exams'] ?? [])
+                    .where((exam) => exam['status'] != 'COMPLETED')
+                    .take(3)
+                    .toList(),
+              ),
           ],
         ],
       ),
     );
   }
 
+  Widget _buildSearchResults() {
+    final query = _searchQuery.toLowerCase();
+    final matches = <MapEntry<String, Map<String, dynamic>>>[];
+    for (final entry in _data.entries) {
+      for (final record in _visibleRecords(entry.key)) {
+        final content =
+            '${_recordTitle(entry.key, record)} ${_recordSubtitle(entry.key, record)}'
+                .toLowerCase();
+        if (content.contains(query)) {
+          matches.add(MapEntry(entry.key, record));
+          if (matches.length == 6) break;
+        }
+      }
+      if (matches.length == 6) break;
+    }
+
+    if (matches.isEmpty) {
+      return _emptyState(
+        'No matching results',
+        'Try a different course, lesson, or assignment name.',
+      );
+    }
+
+    return Card(
+      child: Column(
+        children: [
+          for (final match in matches)
+            ListTile(
+              leading: Icon(_iconForData(match.key)),
+              title: Text(_recordTitle(match.key, match.value)),
+              subtitle: Text(_recordSubtitle(match.key, match.value)),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => _openDataTab(match.key),
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _openDataTab(String dataKey) {
+    final tabId = switch (dataKey) {
+      'attempts' => 'performance',
+      'timetable' => 'live',
+      'questions' => 'qna',
+      'fees' =>
+        _role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN'
+            ? 'finance'
+            : 'fees',
+      _ => dataKey,
+    };
+    final index = _tabs.indexWhere((tab) => tab.id == tabId);
+    if (index >= 0) DefaultTabController.of(context).animateTo(index);
+  }
+
   List<_MetricValue> _overviewMetrics() {
+    if (_role == 'SUPER_ADMIN') {
+      final students = _data['students'] ?? [];
+      final totalCollected = students.fold<double>(
+        0,
+        (total, student) => total + _number(student['paidFee']),
+      );
+      final meanAttendance = students.isEmpty
+          ? 0.0
+          : students.fold<double>(
+                  0,
+                  (total, student) =>
+                      total + _number(student['attendanceRate']),
+                ) /
+                students.length;
+      return [
+        _MetricValue(
+          'Enrolled students',
+          '${students.length}',
+          Icons.school_outlined,
+        ),
+        _MetricValue(
+          'Faculty registry',
+          '${_data['teachers']?.length ?? 0}',
+          Icons.co_present_outlined,
+        ),
+        _MetricValue(
+          'Student fee collections',
+          _currency(totalCollected),
+          Icons.payments_outlined,
+        ),
+        _MetricValue(
+          'Mean attendance',
+          '${meanAttendance.toStringAsFixed(1)}%',
+          Icons.event_available_outlined,
+        ),
+      ];
+    }
+
     final values = <_MetricValue>[
       _MetricValue(
         'Students',
@@ -801,6 +1526,67 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     );
   }
 
+  List<Widget> _feeStatementActions() {
+    if (_role == 'STUDENT') {
+      final profile = _activeProfile();
+      final student = {
+        ...profile,
+        'fullName': profile['fullName'] ?? _user['name'],
+      };
+      return [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton.tonalIcon(
+            onPressed: () => _generateFeeStatementPdf(student),
+            icon: const Icon(Icons.picture_as_pdf_outlined),
+            label: const Text('Generate fee PDF'),
+          ),
+        ),
+        const SizedBox(height: 12),
+      ];
+    }
+
+    if (_role == 'PARENT') {
+      final students = _linkedStudentRecords();
+      if (students.isEmpty) return [];
+      return [
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final student in students)
+              OutlinedButton.icon(
+                onPressed: () => _generateFeeStatementPdf(student),
+                icon: const Icon(Icons.picture_as_pdf_outlined),
+                label: Text(
+                  'Fee PDF · ${student['fullName'] as String? ?? 'Student'}',
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+      ];
+    }
+
+    return [];
+  }
+
+  Future<void> _generateFeeStatementPdf(Map<String, dynamic> student) async {
+    try {
+      await FeePdfService.shareStatement(student);
+    } catch (error) {
+      _showMessage('Could not create the fee PDF: $error');
+    }
+  }
+
+  Future<void> _generatePaymentReceiptPdf(Map<String, dynamic> payment) async {
+    try {
+      await FeePdfService.shareReceipt(payment);
+    } catch (error) {
+      _showMessage('Could not create the receipt PDF: $error');
+    }
+  }
+
   Widget _feeAmount(String label, double amount) => SizedBox(
     width: 96,
     child: Column(
@@ -853,13 +1639,26 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
             .where((item) => item['studentId'] == profile['id'])
             .toList();
       }
-      if (key == 'exams' && profile['batchName'] is String) {
+      if (key == 'attempts') {
+        return records
+            .where((item) => item['studentId'] == profile['id'])
+            .toList();
+      }
+      if (key == 'exams') {
+        final batchName = profile['batchName'];
         return records.where((item) {
-          final batchNames = item['batchNames'];
-          return item['status'] != 'COMPLETED' &&
-              (batchNames is! List ||
-                  batchNames.isEmpty ||
-                  batchNames.contains(profile['batchName']));
+          if (item['status'] == 'COMPLETED') return false;
+          final batchNames = item['batchNames'] is List
+              ? (item['batchNames'] as List).whereType<String>().toList()
+              : <String>[];
+          final batchIds = item['batchIds'] is List
+              ? (item['batchIds'] as List).whereType<String>().toList()
+              : <String>[];
+          return (profile['batchId'] is String &&
+                  batchIds.contains(profile['batchId'])) ||
+              (batchName is String && batchNames.contains(batchName)) ||
+              (batchIds.isEmpty &&
+                  (batchNames.isEmpty || batchNames.contains('All Batches')));
         }).toList();
       }
     }
@@ -884,6 +1683,137 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     }
     return records;
   }
+
+  List<Map<String, dynamic>> _studentAssessments() {
+    final exams = _visibleRecords('exams');
+    exams.sort((left, right) {
+      final leftDate = DateTime.tryParse(left['startsAt']?.toString() ?? '');
+      final rightDate = DateTime.tryParse(right['startsAt']?.toString() ?? '');
+      return (rightDate ?? DateTime.fromMillisecondsSinceEpoch(0)).compareTo(
+        leftDate ?? DateTime.fromMillisecondsSinceEpoch(0),
+      );
+    });
+    return exams;
+  }
+
+  Widget _assessmentCard(Map<String, dynamic> exam) {
+    final profile = _activeProfile();
+    final examId = exam['id'];
+    final attempts =
+        (_data['attempts'] ?? [])
+            .where(
+              (attempt) =>
+                  attempt['studentId'] == profile['id'] &&
+                  attempt['examId'] == examId,
+            )
+            .toList()
+          ..sort((left, right) {
+            final leftDate = DateTime.tryParse(
+              left['submittedAt']?.toString() ?? '',
+            );
+            final rightDate = DateTime.tryParse(
+              right['submittedAt']?.toString() ?? '',
+            );
+            return (rightDate ?? DateTime.fromMillisecondsSinceEpoch(0))
+                .compareTo(leftDate ?? DateTime.fromMillisecondsSinceEpoch(0));
+          });
+    final latestAttempt = attempts.isEmpty ? null : attempts.first;
+    final questions = exam['questions'] is List
+        ? (exam['questions'] as List).whereType<Map>().toList()
+        : <Map>[];
+    final hasNegativeMarking = questions.any(
+      (question) => _number(question['negativeMarks']) > 0,
+    );
+    final colors = Theme.of(context).colorScheme;
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      color: colors.primaryContainer.withValues(alpha: .42),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: colors.primary.withValues(alpha: .2)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 7,
+              runSpacing: 6,
+              children: [
+                _assessmentTag(
+                  _humanize(exam['type']?.toString() ?? 'Assessment'),
+                ),
+                _assessmentTag(
+                  hasNegativeMarking
+                      ? 'Negative marking'
+                      : 'No negative marking',
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              exam['title']?.toString() ?? 'Teacher assessment',
+              style: Theme.of(
+                context,
+              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              '${_number(exam['durationMinutes']).toStringAsFixed(0)} min'
+              ' · ${_number(exam['totalMarks']).toStringAsFixed(0)} marks'
+              ' · ${questions.length} questions',
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+            ),
+            if (latestAttempt != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                'Latest result: ${_number(latestAttempt['score']).toStringAsFixed(1)}'
+                ' / ${_number(latestAttempt['totalMarks']).toStringAsFixed(1)}'
+                ' (${_number(latestAttempt['percentage']).toStringAsFixed(1)}%)',
+                style: TextStyle(
+                  color: colors.primary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+            const SizedBox(height: 14),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: questions.isEmpty ? null : () => _launchExam(exam),
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: Text(
+                  latestAttempt == null
+                      ? 'Start assessment'
+                      : 'Retake assessment',
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _assessmentTag(String label) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: Theme.of(context).colorScheme.surface.withValues(alpha: .75),
+      borderRadius: BorderRadius.circular(99),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      child: Text(
+        label,
+        style: Theme.of(
+          context,
+        ).textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w700),
+      ),
+    ),
+  );
 
   List<Map<String, dynamic>> _linkedStudentRecords() {
     final linked = _activeProfile()['linkedStudents'];
@@ -959,6 +1889,11 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                 spacing: 8,
                 children: [
                   TextButton.icon(
+                    onPressed: () => _generateFeeStatementPdf(record),
+                    icon: const Icon(Icons.picture_as_pdf_outlined),
+                    label: const Text('Generate fee PDF'),
+                  ),
+                  TextButton.icon(
                     onPressed: () => _updateStudentFees(record),
                     icon: const Icon(Icons.edit_note_outlined),
                     label: const Text('Fee settings'),
@@ -969,6 +1904,15 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                     label: const Text('Share statement'),
                   ),
                 ],
+              ),
+            if (key == 'fees')
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => _generatePaymentReceiptPdf(record),
+                  icon: const Icon(Icons.picture_as_pdf_outlined),
+                  label: const Text('Generate receipt PDF'),
+                ),
               ),
             if (key == 'courses' &&
                 (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN'))
@@ -1186,6 +2130,9 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                   if (item['id'] != null && item['name'] != null)
                     _FormOption('${item['id']}', '${item['name']}'),
               ],
+              emptyOptionsHint:
+                  'Create a course curriculum before scheduling a batch.',
+              emptyOptionsError: 'No course curricula available',
             ),
             const _FormField('roomNumber', 'Room', required: false),
             const _FormField('timing', 'Timing', required: false),
@@ -1385,14 +2332,38 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
   }
 
   Future<void> _createExam() async {
+    final batches = _visibleRecords('batches');
     await _showForm(
       'Create online assessment',
       [
         const _FormField('title', 'Exam title'),
-        const _FormField('courseName', 'Course name', required: false),
+        _FormField(
+          'batchId',
+          'Assign to batch',
+          options: [
+            for (final batch in batches)
+              if (batch['id'] is String)
+                _FormOption(
+                  batch['id'] as String,
+                  [
+                    batch['name']?.toString() ?? 'Batch',
+                    if (batch['courseName'] is String)
+                      batch['courseName'] as String,
+                  ].join(' · '),
+                ),
+          ],
+          emptyOptionsHint: 'Create a batch before publishing an assessment.',
+          emptyOptionsError: 'No batches available',
+        ),
         const _FormField('totalMarks', 'Total marks', number: true),
         const _FormField('passingMarks', 'Passing marks', number: true),
         const _FormField('durationMinutes', 'Duration (minutes)', number: true),
+        const _FormField(
+          'negativeMarks',
+          'Negative marks per wrong answer',
+          initial: '0',
+          number: true,
+        ),
         const _FormField('subjectName', 'Question subject'),
         const _FormField('questionText', 'Question'),
         const _FormField('optionA', 'Option A'),
@@ -1403,6 +2374,40 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         const _FormField('explanation', 'Answer explanation', required: false),
       ],
       (values) {
+        final batchId = values.remove('batchId');
+        final batch = batches
+            .where((item) => item['id'] == batchId)
+            .firstOrNull;
+        if (batch == null) {
+          throw const HighStudyApiException(
+            'Choose a batch before publishing this assessment.',
+          );
+        }
+        final courseName = batch['courseName']?.toString();
+        final totalMarks = values['totalMarks'] as num? ?? 20;
+        final passingMarks = values['passingMarks'] as num? ?? 8;
+        final durationMinutes = values['durationMinutes'] as num? ?? 45;
+        final negativeMarks = values.remove('negativeMarks') as num? ?? 0;
+        if (totalMarks <= 0) {
+          throw const HighStudyApiException(
+            'Total marks must be greater than zero.',
+          );
+        }
+        if (passingMarks < 0 || passingMarks > totalMarks) {
+          throw const HighStudyApiException(
+            'Passing marks must be between zero and total marks.',
+          );
+        }
+        if (durationMinutes <= 0) {
+          throw const HighStudyApiException(
+            'Duration must be greater than zero minutes.',
+          );
+        }
+        if (negativeMarks < 0) {
+          throw const HighStudyApiException(
+            'Negative marks cannot be less than zero.',
+          );
+        }
         final correctOption = (values.remove('correctOption') as String? ?? 'A')
             .trim()
             .toUpperCase();
@@ -1425,12 +2430,16 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         }
         return HighStudyApiService.post('exams', {
           ...values,
+          'courseName': courseName ?? 'NEET Masterclass',
+          'batchNames': [batch['name']],
           'questions': [
             {
               'subjectName': subjectName,
               'questionText': questionText,
               'options': options,
               'explanation': explanation,
+              'marks': totalMarks,
+              'negativeMarks': negativeMarks,
             },
           ],
         });
@@ -2195,7 +3204,13 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     if (tabId == 'materials' && _role == 'TEACHER') return 'Upload';
     if (tabId == 'qna' && _role == 'STUDENT') return 'Ask';
     if (tabId == 'ai' && _role == 'STUDENT') return 'Ask AI';
-    if (tabId == 'fees' || tabId == 'finance') return 'Record payment';
+    if (tabId == 'fees' || tabId == 'finance') {
+      if (_role == 'STUDENT' || _role == 'PARENT') return 'Pay fee';
+      if (_role == 'BRANCH_ADMIN' || _role == 'INSTITUTE_ADMIN') {
+        return 'Record payment';
+      }
+      return null;
+    }
     if (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN') {
       return const {
         'branches': 'Add',
@@ -2353,6 +3368,16 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
 List<_WorkspaceTab> _tabsForRole(String role) {
   switch (role) {
     case 'SUPER_ADMIN':
+      return const [
+        _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+        _WorkspaceTab('courses', 'Courses', Icons.menu_book_outlined),
+        _WorkspaceTab('batches', 'Batches', Icons.calendar_month_outlined),
+        _WorkspaceTab('students', 'Students', Icons.school_outlined),
+        _WorkspaceTab('teachers', 'Teachers', Icons.co_present_outlined),
+        _WorkspaceTab('finance', 'Finance', Icons.payments_outlined),
+        _WorkspaceTab('audit', 'Audit logs', Icons.receipt_long_outlined),
+        _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
+      ];
     case 'INSTITUTE_ADMIN':
       return const [
         _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
@@ -2363,6 +3388,7 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('teachers', 'Teachers', Icons.co_present_outlined),
         _WorkspaceTab('finance', 'Finance', Icons.payments_outlined),
         _WorkspaceTab('audit', 'Audit logs', Icons.receipt_long_outlined),
+        _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'BRANCH_ADMIN':
       return const [
@@ -2375,6 +3401,7 @@ List<_WorkspaceTab> _tabsForRole(String role) {
           Icons.event_available_outlined,
         ),
         _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+        _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'TEACHER':
       return const [
@@ -2389,17 +3416,21 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),
         _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
         _WorkspaceTab('qna', 'Student Q&A', Icons.forum_outlined),
+        _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'STUDENT':
       return const [
         _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
-        _WorkspaceTab('mylearning', 'My learning', Icons.menu_book_outlined),
-        _WorkspaceTab('live', 'Live & schedule', Icons.calendar_month_outlined),
+        _WorkspaceTab('courses', 'Courses', Icons.menu_book_outlined),
+        _WorkspaceTab('materials', 'Materials', Icons.folder_open_outlined),
         _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
         _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),
+        _WorkspaceTab('live', 'Timetable', Icons.calendar_month_outlined),
         _WorkspaceTab('qna', 'Ask a teacher', Icons.forum_outlined),
         _WorkspaceTab('ai', 'AI tutor', Icons.auto_awesome_outlined),
         _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+        _WorkspaceTab('performance', 'Results', Icons.bar_chart_outlined),
+        _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'PARENT':
       return const [
@@ -2411,12 +3442,40 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         ),
         _WorkspaceTab('performance', 'Performance', Icons.bar_chart_outlined),
         _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+        _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     default:
       return const [
         _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
+        _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
   }
+}
+
+List<_WorkspaceTab> _primaryTabsForRole(String role) {
+  final tabs = _tabsForRole(role);
+  final preferredIds = switch (role) {
+    'SUPER_ADMIN' => ['overview', 'courses', 'students', 'finance', 'profile'],
+    'INSTITUTE_ADMIN' => [
+      'overview',
+      'branches',
+      'students',
+      'finance',
+      'profile',
+    ],
+    'BRANCH_ADMIN' => ['overview', 'students', 'attendance', 'fees', 'profile'],
+    'TEACHER' => [
+      'overview',
+      'batches',
+      'attendance',
+      'assignments',
+      'profile',
+    ],
+    'STUDENT' => ['overview', 'courses', 'materials', 'exams', 'profile'],
+    'PARENT' => ['overview', 'attendance', 'performance', 'fees', 'profile'],
+    _ => ['overview', 'profile'],
+  };
+  return tabs.where((tab) => preferredIds.contains(tab.id)).toList();
 }
 
 String _roleLabel(String role) => switch (role) {
@@ -2445,6 +3504,80 @@ class _MetricValue {
   final IconData icon;
 }
 
+class _ProfileSetupPreviewScreen extends StatelessWidget {
+  const _ProfileSetupPreviewScreen({
+    required this.name,
+    required this.email,
+    required this.phone,
+  });
+
+  final String name;
+  final String email;
+  final String phone;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Profile setup')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const LearningSpacePrototypeNotice(
+            message:
+                'Preview only: profile editing is not connected to the institute account service. Changes will not be saved.',
+          ),
+          const SizedBox(height: 20),
+          TextFormField(
+            initialValue: name,
+            readOnly: true,
+            decoration: const InputDecoration(
+              labelText: 'Full name',
+              prefixIcon: Icon(Icons.person_outline_rounded),
+            ),
+          ),
+          const SizedBox(height: 14),
+          TextFormField(
+            initialValue: email,
+            readOnly: true,
+            decoration: const InputDecoration(
+              labelText: 'Email',
+              prefixIcon: Icon(Icons.email_outlined),
+            ),
+          ),
+          const SizedBox(height: 14),
+          TextFormField(
+            initialValue: phone,
+            readOnly: true,
+            decoration: const InputDecoration(
+              labelText: 'Phone',
+              prefixIcon: Icon(Icons.phone_outlined),
+            ),
+          ),
+          const SizedBox(height: 20),
+          FilledButton(
+            onPressed: () => showDialog<void>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: const Text('Profile editing is not connected'),
+                content: const Text(
+                  'Please contact your institute administrator to update your account details.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('OK'),
+                  ),
+                ],
+              ),
+            ),
+            child: const Text('Preview profile setup'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _FormField {
   const _FormField(
     this.key,
@@ -2454,6 +3587,8 @@ class _FormField {
     this.number = false,
     this.secret = false,
     this.options,
+    this.emptyOptionsHint = 'No options available.',
+    this.emptyOptionsError = 'No options available',
   });
 
   final String key;
@@ -2463,6 +3598,8 @@ class _FormField {
   final bool number;
   final bool secret;
   final List<_FormOption>? options;
+  final String emptyOptionsHint;
+  final String emptyOptionsError;
 }
 
 class _FormOption {
@@ -2580,7 +3717,7 @@ class _RecordFormSheetState extends State<_RecordFormSheet> {
                                   decoration: InputDecoration(
                                     labelText: field.label,
                                     helperText: field.options!.isEmpty
-                                        ? 'Create a course curriculum before scheduling a batch.'
+                                        ? field.emptyOptionsHint
                                         : null,
                                     border: const OutlineInputBorder(),
                                   ),
@@ -2588,7 +3725,7 @@ class _RecordFormSheetState extends State<_RecordFormSheet> {
                                     if (field.required &&
                                         (value == null || value.isEmpty)) {
                                       return field.options!.isEmpty
-                                          ? 'No course curricula available'
+                                          ? field.emptyOptionsError
                                           : 'Required';
                                     }
                                     return null;

@@ -100,6 +100,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
   const [newExamMarks, setNewExamMarks] = useState(20);
   const [newExamNegativeMarks, setNewExamNegativeMarks] = useState(0);
   const [examCreateError, setExamCreateError] = useState('');
+  const [isCreatingExam, setIsCreatingExam] = useState(false);
   const [examQuestionDrafts, setExamQuestionDrafts] = useState<QuestionDraft[]>([{
     questionText: '',
     options: ['', '', '', ''],
@@ -172,7 +173,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
     setIsAddAsnOpen(false);
   };
 
-  const handleCreateExamSubmit = (e: React.FormEvent) => {
+  const handleCreateExamSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newExamTitle.trim()) return;
     const selectedBatch = batches.find((batch) => batch.id === selectedExamBatchId);
@@ -192,21 +193,23 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
 
     const questionMarks = Number(newExamMarks) || 1;
     const subject = subjects.find((item) => item.courseId === selectedCourse.id) || subjects[0];
-    createExam({
-      title: newExamTitle.trim(),
-      classLevel: selectedExamClass,
-      courseId: selectedCourse.id,
-      courseName: selectedCourse.name,
-      batchIds: [selectedBatch.id],
-      batchNames: [selectedBatch.name],
-      totalQuestions: examQuestionDrafts.length,
-      totalMarks: questionMarks * examQuestionDrafts.length,
-      passingMarks: Math.ceil(questionMarks * examQuestionDrafts.length * 0.4),
-      durationMinutes: Number(newExamDuration) || 45,
-      startsAt: new Date().toISOString(),
-      endsAt: new Date(Date.now() + 7 * 86400000).toISOString(),
-      type: 'MOCK_TEST',
-      questions: examQuestionDrafts.map((draft, questionIndex) => ({
+    setIsCreatingExam(true);
+    try {
+      await createExam({
+        title: newExamTitle.trim(),
+        classLevel: selectedExamClass,
+        courseId: selectedCourse.id,
+        courseName: selectedCourse.name,
+        batchIds: [selectedBatch.id],
+        batchNames: [selectedBatch.name],
+        totalQuestions: examQuestionDrafts.length,
+        totalMarks: questionMarks * examQuestionDrafts.length,
+        passingMarks: Math.ceil(questionMarks * examQuestionDrafts.length * 0.4),
+        durationMinutes: Number(newExamDuration) || 45,
+        startsAt: new Date().toISOString(),
+        endsAt: new Date(Date.now() + 7 * 86400000).toISOString(),
+        type: 'MOCK_TEST',
+        questions: examQuestionDrafts.map((draft, questionIndex) => ({
           id: `question-${Date.now()}-${questionIndex + 1}`,
           subjectId: subject?.id || selectedCourse.id,
           subjectName: subject?.name || selectedCourse.name,
@@ -221,7 +224,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
           marks: questionMarks,
           negativeMarks: Number(newExamNegativeMarks) || 0,
         })),
-    });
+      });
+    } catch (error) {
+      setExamCreateError(error instanceof Error ? error.message : 'Could not publish assessment.');
+      return;
+    } finally {
+      setIsCreatingExam(false);
+    }
 
     setNewExamTitle('');
     setExamQuestionDrafts([{
@@ -1018,9 +1027,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
+                  disabled={isCreatingExam}
+                  className="px-4 py-1.5 font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  Publish Assessment
+                  {isCreatingExam ? 'Publishing...' : 'Publish Assessment'}
                 </button>
               </div>
             </form>

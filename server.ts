@@ -1877,7 +1877,9 @@ app.post('/api/exams', async (req: Request, res: Response) => {
     if (Array.isArray(questions)) {
       for (const q of questions) {
         await db.insert(schema.examQuestions).values({
-          id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: typeof q.id === 'string' && q.id.trim()
+            ? q.id
+            : `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           examId,
           subjectName: q.subjectName || 'Physics',
           questionText: q.questionText,
@@ -1885,7 +1887,7 @@ app.post('/api/exams', async (req: Request, res: Response) => {
           explanation: q.explanation || 'Verified answer explanation.',
           difficulty: q.difficulty || 'MEDIUM',
           marks: Number(q.marks) || 4,
-          negativeMarks: Number(q.negativeMarks) || 1,
+          negativeMarks: q.negativeMarks == null ? 1 : Number(q.negativeMarks),
         });
       }
     }

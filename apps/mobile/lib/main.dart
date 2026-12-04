@@ -1,12 +1,15 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'screens/mobile_root_screen.dart';
+import 'services/api_service.dart';
+import 'theme/learning_space_theme.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  await HighStudyApiService.initialize();
+
   runApp(const HighStudyMobileApp());
 }
-
 class HighStudyMobileApp extends StatefulWidget {
   const HighStudyMobileApp({super.key});
 
@@ -28,36 +31,11 @@ class _HighStudyMobileAppState extends State<HighStudyMobileApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Mission Carrier',
+      title: 'Learning Space',
       debugShowCheckedModeBanner: false,
       themeMode: _themeMode,
-      theme: ThemeData(
-        brightness: Brightness.light,
-        scaffoldBackgroundColor: const Color(0xFFF8FAFC),
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF0F172A),
-          primary: const Color(0xFF0F172A),
-          secondary: const Color(0xFF2563EB),
-        ),
-        textTheme: GoogleFonts.plusJakartaSansTextTheme(
-          ThemeData.light().textTheme,
-        ),
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF090D16),
-        colorScheme: ColorScheme.fromSeed(
-          brightness: Brightness.dark,
-          seedColor: const Color(0xFF38BDF8),
-          primary: const Color(0xFF38BDF8),
-          surface: const Color(0xFF0F172A),
-        ),
-        textTheme: GoogleFonts.plusJakartaSansTextTheme(
-          ThemeData.dark().textTheme,
-        ),
-        useMaterial3: true,
-      ),
+      theme: LearningSpaceTheme.light,
+      darkTheme: LearningSpaceTheme.dark,
       home: MobileRootScreen(onToggleTheme: _toggleTheme),
     );
   }

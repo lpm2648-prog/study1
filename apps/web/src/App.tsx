@@ -39,6 +39,7 @@ function HighStudyWorkspace({ onSignOut }: { onSignOut: () => void }) {
   });
 
   const [isExamModalOpen, setIsExamModalOpen] = useState<boolean>(false);
+  const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
   const [isAiTutorOpen, setIsAiTutorOpen] = useState<boolean>(false);
   const [isAnnouncementsOpen, setIsAnnouncementsOpen] = useState<boolean>(false);
   const [isDataControlsOpen, setIsDataControlsOpen] = useState<boolean>(false);
@@ -54,9 +55,20 @@ function HighStudyWorkspace({ onSignOut }: { onSignOut: () => void }) {
   }, [isDark]);
 
   const activeStudent = students.find((student) => student.userId === currentUser.id) || students[0];
-  const activeExam = currentRole === 'STUDENT'
-    ? exams.find((exam) => exam.batchIds.length === 0 || exam.batchIds.includes(activeStudent?.batchId || '')) || null
+  const assignedStudentExam = currentRole === 'STUDENT'
+    ? exams.find((exam) => {
+        if (exam.status === 'COMPLETED') return false;
+        if (
+          exam.batchIds.includes(activeStudent?.batchId || '') ||
+          exam.batchNames.includes(activeStudent?.batchName || '')
+        ) return true;
+        return exam.batchIds.length === 0 &&
+          (exam.batchNames.length === 0 || exam.batchNames.includes('All Batches'));
+      }) || null
     : exams[0] || null;
+  const activeExam = currentRole === 'STUDENT' && selectedExamId
+    ? exams.find((exam) => exam.id === selectedExamId) || null
+    : assignedStudentExam;
 
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors">
@@ -97,7 +109,10 @@ function HighStudyWorkspace({ onSignOut }: { onSignOut: () => void }) {
           ) : currentRole === 'STUDENT' ? (
             <StudentDashboard
               activeTab={activeTab}
-              onLaunchExam={() => setIsExamModalOpen(true)}
+              onLaunchExam={(examId) => {
+                setSelectedExamId(examId);
+                setIsExamModalOpen(true);
+              }}
               onOpenAiTutor={() => setIsAiTutorOpen(true)}
             />
           ) : (
@@ -110,9 +125,13 @@ function HighStudyWorkspace({ onSignOut }: { onSignOut: () => void }) {
       {isExamModalOpen && activeExam && (
         <LiveExamModal
           exam={activeExam}
-          onClose={() => setIsExamModalOpen(false)}
+          onClose={() => {
+            setIsExamModalOpen(false);
+            setSelectedExamId(null);
+          }}
           onComplete={() => {
             setIsExamModalOpen(false);
+            setSelectedExamId(null);
           }}
         />
       )}
