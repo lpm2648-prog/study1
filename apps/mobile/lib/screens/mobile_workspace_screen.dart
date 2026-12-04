@@ -1158,38 +1158,56 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         ], (values) => HighStudyApiService.post('courses', values));
       case 'batches':
         final branch = _data['branches']?.firstOrNull ?? {};
-        final course = _data['courses']?.firstOrNull ?? {};
-        await _showForm('Schedule batch', [
-          const _FormField('name', 'Batch name'),
-          const _FormField('code', 'Batch code'),
-          _FormField(
-            'branchId',
-            'Branch ID',
-            required: false,
-            initial: '${branch['id'] ?? ''}',
-          ),
-          _FormField(
-            'branchName',
-            'Branch name',
-            required: false,
-            initial: '${branch['name'] ?? ''}',
-          ),
-          _FormField(
-            'courseId',
-            'Course ID',
-            required: false,
-            initial: '${course['id'] ?? ''}',
-          ),
-          _FormField(
-            'courseName',
-            'Course name',
-            required: false,
-            initial: '${course['name'] ?? ''}',
-          ),
-          const _FormField('roomNumber', 'Room', required: false),
-          const _FormField('timing', 'Timing', required: false),
-          const _FormField('maxCapacity', 'Maximum capacity', number: true),
-        ], (values) => HighStudyApiService.post('batches', values));
+        final courses = _data['courses'] ?? const <Map<String, dynamic>>[];
+        final course = courses.firstOrNull ?? {};
+        await _showForm(
+          'Schedule batch',
+          [
+            const _FormField('name', 'Batch name'),
+            const _FormField('code', 'Batch code'),
+            _FormField(
+              'branchId',
+              'Branch ID',
+              required: false,
+              initial: '${branch['id'] ?? ''}',
+            ),
+            _FormField(
+              'branchName',
+              'Branch name',
+              required: false,
+              initial: '${branch['name'] ?? ''}',
+            ),
+            _FormField(
+              'courseId',
+              'Course Curriculum *',
+              initial: '${course['id'] ?? ''}',
+              options: [
+                for (final item in courses)
+                  if (item['id'] != null && item['name'] != null)
+                    _FormOption('${item['id']}', '${item['name']}'),
+              ],
+            ),
+            const _FormField('roomNumber', 'Room', required: false),
+            const _FormField('timing', 'Timing', required: false),
+            const _FormField('maxCapacity', 'Maximum capacity', number: true),
+          ],
+          (values) {
+            final selectedCourse = courses
+                .where((item) => '${item['id']}' == values['courseId'])
+                .firstOrNull;
+            if (selectedCourse == null) {
+              throw StateError(
+                'Select an existing course curriculum before scheduling this batch.',
+              );
+            }
+            return HighStudyApiService.post('batches', {
+              ...values,
+              'courseName': selectedCourse['name'],
+              if (selectedCourse['classLevel'] != null)
+                'classLevel': selectedCourse['classLevel'],
+            });
+          },
+        );
       case 'students':
         final branch = _data['branches']?.firstOrNull ?? {};
         final course = _data['courses']?.firstOrNull ?? {};
@@ -2435,6 +2453,7 @@ class _FormField {
     this.required = true,
     this.number = false,
     this.secret = false,
+    this.options,
   });
 
   final String key;
@@ -2443,6 +2462,14 @@ class _FormField {
   final bool required;
   final bool number;
   final bool secret;
+  final List<_FormOption>? options;
+}
+
+class _FormOption {
+  const _FormOption(this.value, this.label);
+
+  final String value;
+  final String label;
 }
 
 class _RecordFormSheet extends StatefulWidget {
@@ -2460,6 +2487,13 @@ class _RecordFormSheetState extends State<_RecordFormSheet> {
   late final Map<String, TextEditingController> _controllers = {
     for (final field in widget.fields)
       field.key: TextEditingController(text: field.initial),
+  };
+  late final Map<String, String?> _selectedOptions = {
+    for (final field in widget.fields)
+      if (field.options != null)
+        field.key: field.options!.any((option) => option.value == field.initial)
+            ? field.initial
+            : null,
   };
 
   @override
@@ -2501,34 +2535,71 @@ class _RecordFormSheetState extends State<_RecordFormSheet> {
                       .map(
                         (field) => Padding(
                           padding: const EdgeInsets.only(bottom: 12),
-                          child: TextFormField(
-                            controller: _controllers[field.key],
-                            obscureText: field.secret,
-                            keyboardType: field.number
-                                ? const TextInputType.numberWithOptions(
-                                    decimal: true,
-                                  )
-                                : TextInputType.text,
-                            minLines: field.label.length > 30 ? 2 : 1,
-                            maxLines: field.label.length > 30 ? 4 : 1,
-                            decoration: InputDecoration(
-                              labelText: field.label,
-                              border: const OutlineInputBorder(),
-                            ),
-                            validator: (value) {
-                              if (field.required &&
-                                  (value == null || value.trim().isEmpty)) {
-                                return 'Required';
-                              }
-                              if (field.number &&
-                                  value != null &&
-                                  value.trim().isNotEmpty &&
-                                  num.tryParse(value.trim()) == null) {
-                                return 'Enter a number';
-                              }
-                              return null;
-                            },
-                          ),
+                          child: field.options == null
+                              ? TextFormField(
+                                  controller: _controllers[field.key],
+                                  obscureText: field.secret,
+                                  keyboardType: field.number
+                                      ? const TextInputType.numberWithOptions(
+                                          decimal: true,
+                                        )
+                                      : TextInputType.text,
+                                  minLines: field.label.length > 30 ? 2 : 1,
+                                  maxLines: field.label.length > 30 ? 4 : 1,
+                                  decoration: InputDecoration(
+                                    labelText: field.label,
+                                    border: const OutlineInputBorder(),
+                                  ),
+                                  validator: (value) {
+                                    if (field.required &&
+                                        (value == null ||
+                                            value.trim().isEmpty)) {
+                                      return 'Required';
+                                    }
+                                    if (field.number &&
+                                        value != null &&
+                                        value.trim().isNotEmpty &&
+                                        num.tryParse(value.trim()) == null) {
+                                      return 'Enter a number';
+                                    }
+                                    return null;
+                                  },
+                                )
+                              : DropdownButtonFormField<String>(
+                                  initialValue: _selectedOptions[field.key],
+                                  items: [
+                                    for (final option in field.options!)
+                                      DropdownMenuItem(
+                                        value: option.value,
+                                        child: Text(
+                                          option.label,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                  ],
+                                  decoration: InputDecoration(
+                                    labelText: field.label,
+                                    helperText: field.options!.isEmpty
+                                        ? 'Create a course curriculum before scheduling a batch.'
+                                        : null,
+                                    border: const OutlineInputBorder(),
+                                  ),
+                                  validator: (value) {
+                                    if (field.required &&
+                                        (value == null || value.isEmpty)) {
+                                      return field.options!.isEmpty
+                                          ? 'No course curricula available'
+                                          : 'Required';
+                                    }
+                                    return null;
+                                  },
+                                  onChanged: field.options!.isEmpty
+                                      ? null
+                                      : (value) => setState(
+                                          () => _selectedOptions[field.key] =
+                                              value,
+                                        ),
+                                ),
                         ),
                       )
                       .toList(),
@@ -2548,8 +2619,10 @@ class _RecordFormSheetState extends State<_RecordFormSheet> {
                   onPressed: () {
                     if (!_formKey.currentState!.validate()) return;
                     Navigator.pop(context, {
-                      for (final entry in _controllers.entries)
-                        entry.key: entry.value.text,
+                      for (final field in widget.fields)
+                        field.key: field.options == null
+                            ? _controllers[field.key]!.text
+                            : _selectedOptions[field.key] ?? '',
                     });
                   },
                   child: const Text('Save'),
