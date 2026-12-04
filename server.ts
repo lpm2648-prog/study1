@@ -1070,6 +1070,7 @@ app.get('/api/health', async (_req: Request, res: Response) => {
       timestamp: new Date().toISOString(),
     });
   } catch (err: any) {
+    console.error('HEALTH DATABASE ERROR:', err);
     res.status(500).json({ status: 'DOWN', error: err.message });
   }
 });
