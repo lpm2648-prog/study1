@@ -28,7 +28,7 @@ import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { db } from './src/db/index.ts';
 import * as schema from './src/db/schema.ts';
-import { eq, desc, sql } from 'drizzle-orm';
+import { eq, desc, gte, sql } from 'drizzle-orm';
 
 dotenv.config();
 
@@ -322,6 +322,22 @@ const getSessionAccount = (req: Request): StoredAuthAccount | undefined => {
     return undefined;
   }
   return authAccounts.find((account) => account.id === session.accountId);
+};
+
+const requireSuperAdmin = (
+  req: Request,
+  res: Response,
+): StoredAuthAccount | undefined => {
+  const account = getSessionAccount(req);
+  if (!account) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return undefined;
+  }
+  if (account.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Super Admin access is required.' });
+    return undefined;
+  }
+  return account;
 };
 
 const setAuthCookie = (res: Response, sessionId: string): void => {
@@ -1082,6 +1098,221 @@ app.get('/api/users', async (_req: Request, res: Response) => {
     res.json(records);
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to fetch user directory' });
+  }
+});
+
+app.get('/api/super-admin/dashboard', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+
+  const requestedMonths = Number(req.query.months);
+  const months = [3, 6, 12].includes(requestedMonths) ? requestedMonths : 6;
+  const now = new Date();
+  const firstMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months + 1, 1),
+  );
+  const monthExpression = sql<string>`to_char(${schema.users.createdAt}, 'YYYY-MM')`;
+
+  try {
+    const [
+      students,
+      teachers,
+      parents,
+      totalUsers,
+      activeUsers,
+      roleRows,
+      growthRows,
+      recentActivities,
+    ] = await Promise.all([
+      db.select({ count: sql<number>`count(*)` }).from(schema.students),
+      db.select({ count: sql<number>`count(*)` }).from(schema.teachers),
+      db.select({ count: sql<number>`count(*)` }).from(schema.parents),
+      db.select({ count: sql<number>`count(*)` }).from(schema.users),
+      db
+        .select({ count: sql<number>`count(*)` })
+        .from(schema.users)
+        .where(eq(schema.users.isActive, true)),
+      db
+        .select({ role: schema.users.role, count: sql<number>`count(*)` })
+        .from(schema.users)
+        .groupBy(schema.users.role),
+      db
+        .select({ month: monthExpression, count: sql<number>`count(*)` })
+        .from(schema.users)
+        .where(gte(schema.users.createdAt, firstMonth))
+        .groupBy(monthExpression)
+        .orderBy(monthExpression),
+      db
+        .select()
+        .from(schema.activityLogs)
+        .orderBy(desc(schema.activityLogs.timestamp))
+        .limit(5),
+    ]);
+
+    const monthlyCounts = new Map(
+      growthRows.map((row) => [row.month, Number(row.count)]),
+    );
+    const userGrowth = Array.from({ length: months }, (_, index) => {
+      const monthDate = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months + index + 1, 1),
+      );
+      const month = `${monthDate.getUTCFullYear()}-${String(
+        monthDate.getUTCMonth() + 1,
+      ).padStart(2, '0')}`;
+      return {
+        month,
+        label: monthDate.toLocaleString('en', {
+          month: 'short',
+          timeZone: 'UTC',
+        }),
+        count: monthlyCounts.get(month) ?? 0,
+      };
+    });
+
+    res.json({
+      statistics: {
+        students: Number(students[0]?.count ?? 0),
+        teachers: Number(teachers[0]?.count ?? 0),
+        parents: Number(parents[0]?.count ?? 0),
+        totalUsers: Number(totalUsers[0]?.count ?? 0),
+        activeUsers: Number(activeUsers[0]?.count ?? 0),
+        uptimeSeconds: Math.floor(process.uptime()),
+        usersByRole: Object.fromEntries(
+          roleRows.map((row) => [row.role, Number(row.count)]),
+        ),
+      },
+      userGrowth,
+      recentActivities,
+      generatedAt: now.toISOString(),
+    });
+  } catch (error) {
+    console.error('Super Admin dashboard query failed:', error);
+    res.status(500).json({ error: 'Could not load Super Admin dashboard data.' });
+  }
+});
+
+app.get('/api/super-admin/users', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  try {
+    const records = await db
+      .select()
+      .from(schema.users)
+      .orderBy(desc(schema.users.createdAt));
+    res.json(records);
+  } catch (error) {
+    console.error('Super Admin user directory query failed:', error);
+    res.status(500).json({ error: 'Could not load the user directory.' });
+  }
+});
+
+app.patch(
+  '/api/super-admin/users/:userId',
+  async (req: Request, res: Response) => {
+    const actor = requireSuperAdmin(req, res);
+    if (!actor) return;
+
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'User details must be an object.' });
+      return;
+    }
+
+    const allowedKeys = new Set(['name', 'email', 'phone']);
+    const keys = Object.keys(body);
+    if (keys.some((key) => !allowedKeys.has(key)) || keys.length === 0) {
+      res.status(400).json({ error: 'Only name, email, and phone can be updated.' });
+      return;
+    }
+
+    const updates: Partial<typeof schema.users.$inferInsert> = {};
+    if (Object.prototype.hasOwnProperty.call(body, 'name')) {
+      if (
+        typeof body.name !== 'string' ||
+        !body.name.trim() ||
+        body.name.trim().length > 120
+      ) {
+        res.status(400).json({ error: 'Enter a name between 1 and 120 characters.' });
+        return;
+      }
+      updates.name = body.name.trim();
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'email')) {
+      if (
+        typeof body.email !== 'string' ||
+        body.email.trim().length > 254 ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())
+      ) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+      updates.email = body.email.trim().toLowerCase();
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'phone')) {
+      if (typeof body.phone !== 'string' || body.phone.trim().length > 40) {
+        res.status(400).json({ error: 'Phone number must be 40 characters or fewer.' });
+        return;
+      }
+      updates.phone = body.phone.trim() || null;
+    }
+
+    try {
+      const updated = await db.transaction(async (transaction) => {
+        const [record] = await transaction
+          .update(schema.users)
+          .set(updates)
+          .where(eq(schema.users.id, req.params.userId))
+          .returning();
+        if (!record) return undefined;
+
+        await transaction.insert(schema.activityLogs).values({
+          id: `log-${randomUUID()}`,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'USER_PROFILE_UPDATED',
+          details: `Updated directory details for user ${record.id}.`,
+          ipAddress: req.ip || null,
+          timestamp: new Date().toISOString(),
+        });
+        return record;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'User was not found.' });
+        return;
+      }
+      res.json(updated);
+    } catch (error) {
+      console.error('Super Admin user update failed:', error);
+      res.status(500).json({ error: 'Could not update the user directory record.' });
+    }
+  },
+);
+
+app.get('/api/super-admin/notifications', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  try {
+    const records = await db
+      .select()
+      .from(schema.announcements)
+      .orderBy(desc(schema.announcements.publishedAt));
+    res.json(records);
+  } catch (error) {
+    console.error('Super Admin notification query failed:', error);
+    res.status(500).json({ error: 'Could not load system announcements.' });
+  }
+});
+
+app.get('/api/super-admin/audit-logs', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  try {
+    const records = await db
+      .select()
+      .from(schema.activityLogs)
+      .orderBy(desc(schema.activityLogs.timestamp))
+      .limit(100);
+    res.json(records);
+  } catch (error) {
+    console.error('Super Admin audit query failed:', error);
+    res.status(500).json({ error: 'Could not load audit records.' });
   }
 });
 
