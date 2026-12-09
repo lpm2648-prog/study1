@@ -9,8 +9,8 @@ import { BranchesController } from './modules/branches/branches.controller.ts';
 import { StudentsController } from './modules/students/students.controller.ts';
 import { ExamsController } from './modules/exams/exams.controller.ts';
 import { AiController } from './modules/ai/ai.controller.ts';
-import { db } from '../../../src/db/index.ts';
-import * as schema from '../../../src/db/schema.ts';
+import { db } from '../../src/db/index.ts';
+import * as schema from '../../src/db/schema.ts';
 import { desc } from 'drizzle-orm';
 
 export function configureApiRoutes(app: express.Express): void {

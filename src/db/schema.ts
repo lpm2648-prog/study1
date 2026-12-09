@@ -146,6 +146,7 @@ export const students = pgTable('students', {
   paidFee: doublePrecision('paid_fee').default(0).notNull(),
   pendingFee: doublePrecision('pending_fee').notNull(),
   status: text('status').default('ACTIVE').notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
 });
 
 // 10. Teacher Profiles
