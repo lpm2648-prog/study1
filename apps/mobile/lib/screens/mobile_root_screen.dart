@@ -1,7 +1,8 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../services/api_service.dart';
 import '../widgets/learning_space_components.dart';
+import 'file_manager_screen.dart';
 import 'mobile_workspace_screen.dart';
 
 class MobileRootScreen extends StatefulWidget {
@@ -124,7 +125,23 @@ class _MobileRootScreenState extends State<MobileRootScreen> {
     final user = account['user'];
     final role = user is Map ? user['role'] : null;
     if (role == 'INSTITUTE_ADMIN' || role == 'BRANCH_ADMIN') {
-      return _UnavailableAdminWorkspace(onSignOut: _signOut);
+      return _UnavailableAdminWorkspace(
+        onSignOut: _signOut,
+        onOpenFiles: () {
+          final userId = user is Map ? user['id'] as String? ?? '' : '';
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => Scaffold(
+                appBar: AppBar(title: const Text('Learning Space Files')),
+                body: FileManagerScreen(
+                  role: role as String,
+                  userId: userId,
+                ),
+              ),
+            ),
+          );
+        },
+      );
     }
     return MobileWorkspaceScreen(
       account: account,
@@ -135,9 +152,13 @@ class _MobileRootScreenState extends State<MobileRootScreen> {
 }
 
 class _UnavailableAdminWorkspace extends StatelessWidget {
-  const _UnavailableAdminWorkspace({required this.onSignOut});
+  const _UnavailableAdminWorkspace({
+    required this.onSignOut,
+    required this.onOpenFiles,
+  });
 
   final Future<void> Function() onSignOut;
+  final VoidCallback onOpenFiles;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -157,6 +178,12 @@ class _UnavailableAdminWorkspace extends StatelessWidget {
               ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: onOpenFiles,
+              icon: const Icon(Icons.folder_copy_outlined),
+              label: const Text('Open File Manager'),
+            ),
+            const SizedBox(height: 8),
             FilledButton.icon(
               onPressed: onSignOut,
               icon: const Icon(Icons.logout_rounded),
@@ -532,12 +559,6 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
                               : const Text('Sign in'),
                         ),
                         const SizedBox(height: 8),
-                        TextButton.icon(
-                          onPressed: _isSigningIn ? null : _configureApi,
-                          icon: const Icon(Icons.settings_ethernet_outlined),
-                          label: const Text('Connection settings'),
-                        ),
-                        const SizedBox(height: 4),
                         Text(
                           'Use the login ID and password provided by your administrator.',
                           textAlign: TextAlign.center,
@@ -554,58 +575,6 @@ class _MobileLoginScreenState extends State<MobileLoginScreen> {
         ),
       ),
     );
-  }
-
-  Future<void> _configureApi() async {
-    final controller = TextEditingController(text: HighStudyApiService.baseUrl);
-    final url = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Server address'),
-        content: TextField(
-          controller: controller,
-          keyboardType: TextInputType.url,
-          decoration: const InputDecoration(
-            labelText: 'API base URL',
-            hintText: 'http://192.168.1.20:3000/api',
-            helperText: 'Use /api at the end. Emulator default: 10.0.2.2:3000',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (url == null) {
-      controller.dispose();
-      return;
-    }
-
-    try {
-      await HighStudyApiService.setBaseUrl(url);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('API server set to ${HighStudyApiService.baseUrl}'),
-          ),
-        );
-      }
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(error.toString())));
-      }
-    } finally {
-      controller.dispose();
-    }
   }
 }
 

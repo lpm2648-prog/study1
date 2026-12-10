@@ -30,6 +30,17 @@ import { useHighStudy } from '../../context/HighStudyContext';
 import { FeeStatementModal } from '../modals/FeeStatementModal';
 import type { Course, FeeComponent, StudyMaterial, Assignment } from '@highstudy/shared-types';
 
+const getMaterialOpenUrl = (fileUrl: string): string => {
+  const prefix = '/uploads/materials/';
+  if (!fileUrl.startsWith(prefix)) return fileUrl;
+
+  const filename = fileUrl.slice(prefix.length);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]+$/i.test(filename)) {
+    return fileUrl;
+  }
+
+  return `/api/materials/download/${encodeURIComponent(filename)}`;
+};
 interface StudentDashboardProps {
   activeTab?: string;
   onLaunchExam: () => void;
@@ -886,7 +897,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               <p>{activeReadingMaterial.description}</p>
               {activeReadingMaterial.fileUrl && (
                 <a
-                  href={activeReadingMaterial.fileUrl}
+                  href={getMaterialOpenUrl(activeReadingMaterial.fileUrl)}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex p-3 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold text-blue-600 dark:text-blue-400 hover:underline"

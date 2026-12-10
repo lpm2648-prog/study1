@@ -241,22 +241,22 @@ export const UploadMaterialModal: React.FC<UploadMaterialModalProps> = ({ isOpen
           </div>
 
           <div>
-            <label htmlFor="material-file" className="block text-slate-500 font-medium mb-1">Upload from your device</label>
-            <input
-              id="material-file"
-              type="file"
-              accept={formData.type === 'VIDEO_LECTURE'
-                ? '.mp4,.webm,.mov,.mp3,.m4a,.wav'
-                : '.pdf,.doc,.docx,.ppt,.pptx,.txt,.csv'}
-              onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
-              className="sr-only"
-            />
-            <label
-              htmlFor="material-file"
-              className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-300"
-            >
+            <span className="mb-1 block font-medium text-slate-500">Upload from your device</span>
+            <label className="relative inline-flex cursor-pointer items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-300">
               <Upload className="h-4 w-4" />
               {selectedFile ? 'Choose a different file' : 'Choose file from system'}
+              <input
+                type="file"
+                aria-label="Choose file from system"
+                accept={formData.type === 'VIDEO_LECTURE'
+                  ? '.mp4,.webm,.mov,.mp3,.m4a,.wav'
+                  : '.pdf,.doc,.docx,.ppt,.pptx,.txt,.csv'}
+                onChange={(event) => {
+                  setSelectedFile(event.currentTarget.files?.[0] || null);
+                  event.currentTarget.value = '';
+                }}
+                className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+              />
             </label>
             <p className="mt-1 text-[11px] text-slate-500">
               {selectedFile

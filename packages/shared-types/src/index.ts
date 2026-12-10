@@ -371,6 +371,7 @@ export interface StudyMaterial {
   fileSizeBytes?: number;
   durationMinutes?: number;
   uploaderTeacherName: string;
+  uploaderUserId?: string;
   uploadedAt: string;
   downloadCount: number;
 }

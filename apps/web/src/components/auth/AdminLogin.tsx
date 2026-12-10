@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { LoginRole } from '../../auth/authClient';
+import { requestPasswordReset, resetPassword, type LoginRole } from '../../auth/authClient';
 
 interface AdminLoginProps {
   onSignIn: (role: LoginRole, loginId: string, password: string) => Promise<void>;
@@ -20,6 +20,12 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({ onSignIn }) => {
   const [hasSuperAdmin, setHasSuperAdmin] = useState<boolean | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isResetOpen, setIsResetOpen] = useState(false);
+  const [resetCode, setResetCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [resetMessage, setResetMessage] = useState('');
+  const [resetCodeRequested, setResetCodeRequested] = useState(false);
+  const [isResetSubmitting, setIsResetSubmitting] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -145,7 +151,81 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({ onSignIn }) => {
           >
             {isSubmitting ? 'Signing in...' : role ? `Sign in as ${LOGIN_ROLES.find((option) => option.value === role)?.label}` : 'Select a role'}
           </button>
+
+          {role && (
+            <button
+              type="button"
+              onClick={() => {
+                setResetMessage('');
+                setResetCodeRequested(false);
+                setResetCode('');
+                setNewPassword('');
+                setIsResetOpen(true);
+              }}
+              className="block w-full text-center text-sm font-medium text-blue-600 hover:text-blue-700"
+            >
+              Forgot password?
+            </button>
+          )}
         </form>
+
+        {isResetOpen && role && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true">
+            <section className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 p-6 shadow-2xl border border-slate-200 dark:border-slate-800">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">Reset password</h2>
+              <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+                We will send a 6-digit code to the email registered for this account.
+              </p>
+
+              <form
+                onSubmit={async (event) => {
+                  event.preventDefault();
+                  setResetMessage('');
+                  setIsResetSubmitting(true);
+                  try {
+                    if (!loginId.trim()) throw new Error('Enter your login ID first.');
+                    if (!resetCodeRequested) {
+                      await requestPasswordReset(role, loginId.trim());
+                      setResetCodeRequested(true);
+                      setResetMessage('A password reset code has been sent to your registered email.');
+                    } else {
+                      await resetPassword(role, loginId.trim(), resetCode.trim(), newPassword);
+                      setIsResetOpen(false);
+                      setErrorMessage('Password reset successfully. Sign in with your new password.');
+                    }
+                  } catch (error) {
+                    setResetMessage(error instanceof Error ? error.message : 'Could not reset the password.');
+                  } finally {
+                    setIsResetSubmitting(false);
+                  }
+                }}
+                className="mt-5 space-y-4"
+              >
+                {resetCodeRequested && (
+                  <>
+                    <div>
+                      <label htmlFor="reset-code" className="block text-sm font-medium text-slate-700 dark:text-slate-300">Verification code</label>
+                      <input id="reset-code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required value={resetCode} onChange={(event) => setResetCode(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-900 dark:text-white" />
+                    </div>
+                    <div>
+                      <label htmlFor="new-password" className="block text-sm font-medium text-slate-700 dark:text-slate-300">New password</label>
+                      <input id="new-password" type="password" minLength={8} maxLength={128} required value={newPassword} onChange={(event) => setNewPassword(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-900 dark:text-white" />
+                    </div>
+                  </>
+                )}
+
+                {resetMessage && <p role="status" className="text-sm text-slate-700 dark:text-slate-300">{resetMessage}</p>}
+
+                <div className="flex gap-3">
+                  <button type="button" onClick={() => setIsResetOpen(false)} className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2.5 font-semibold text-slate-700 dark:text-slate-300">Cancel</button>
+                  <button type="submit" disabled={isResetSubmitting} className="flex-1 rounded-lg bg-blue-600 px-4 py-2.5 font-semibold text-white hover:bg-blue-700 disabled:opacity-60">
+                    {isResetSubmitting ? 'Please wait...' : resetCodeRequested ? 'Reset password' : 'Send reset code'}
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+        )}
       </section>
     </main>
   );

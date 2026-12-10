@@ -18,16 +18,23 @@ import { ParentDashboard } from './components/dashboards/ParentDashboard';
 import { LiveExamModal } from './components/exam/LiveExamModal';
 import { AiTutorModal } from './components/ai/AiTutorModal';
 import { ClearDataConfirmModal } from './components/modals/ClearDataConfirmModal';
+import { FileManagerPage } from './components/files/FileManagerPage';
 import { Bell, X } from 'lucide-react';
 
-function HighStudyWorkspace({ onSignOut }: { onSignOut: () => void }) {
+function HighStudyWorkspace({
+  onSignOut,
+  onSessionExpired,
+}: {
+  onSignOut: () => void;
+  onSessionExpired: () => void;
+}) {
   const { 
     currentUser, 
     currentRole, 
     announcements, 
     exams, 
-    recordExamAttempt, 
-    students 
+    recordExamAttempt,
+    students,
   } = useHighStudy();
 
   const [activeTab, setActiveTab] = useState<string>('overview');
@@ -100,12 +107,21 @@ function HighStudyWorkspace({ onSignOut }: { onSignOut: () => void }) {
 
         {/* Content Viewport */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full">
-          {currentRole === 'SUPER_ADMIN' || currentRole === 'INSTITUTE_ADMIN' ? (
+          {activeTab === 'files' ? (
+            <FileManagerPage
+              role={currentRole}
+              userId={currentUser.id}
+              onSessionExpired={onSessionExpired}
+            />
+          ) : currentRole === 'SUPER_ADMIN' || currentRole === 'INSTITUTE_ADMIN' ? (
             <SuperAdminDashboard activeTab={activeTab} />
           ) : currentRole === 'BRANCH_ADMIN' ? (
             <BranchAdminDashboard activeTab={activeTab} />
           ) : currentRole === 'TEACHER' ? (
-            <TeacherDashboard activeTab={activeTab} />
+            <TeacherDashboard
+              activeTab={activeTab}
+              onOpenFileManager={() => setActiveTab('files')}
+            />
           ) : currentRole === 'STUDENT' ? (
             <StudentDashboard
               activeTab={activeTab}
@@ -235,6 +251,8 @@ export default function App() {
       .finally(() => setAccount(null));
   };
 
+  const handleSessionExpired = () => setAccount(null);
+
   if (isCheckingSession) {
     return (
       <main className="min-h-screen flex items-center justify-center bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300">
@@ -252,7 +270,10 @@ export default function App() {
       user={account.user}
       initialProfiles={account.profiles}
     >
-      <HighStudyWorkspace onSignOut={handleSignOut} />
+      <HighStudyWorkspace
+        onSignOut={handleSignOut}
+        onSessionExpired={handleSessionExpired}
+      />
     </HighStudyProvider>
   );
 }

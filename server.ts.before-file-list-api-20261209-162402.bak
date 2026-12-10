@@ -1,0 +1,4424 @@
+/**
+ * Learning Space Full-Stack Server
+ * Runs Express on port 3000 with Cloud SQL PostgreSQL backend routes
+ * and mounts Vite development middleware.
+ */
+
+import express, { Request, Response } from 'express';
+import { createHmac, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'crypto';
+import { createWriteStream } from 'fs';
+import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises';
+import path from 'path';
+import { Transform } from 'stream';
+import { pipeline } from 'stream/promises';
+import { fileURLToPath } from 'url';
+import { CLASS_LEVELS } from '@highstudy/shared-types';
+import type {
+  AuthProfile,
+  AuthenticatedAccount,
+  ClassLevel,
+  FeeComponent,
+  QuestionTeacherOption,
+  StudentTeacherQuestion,
+  StudyMaterial,
+  User,
+  UserRole,
+} from '@highstudy/shared-types';
+import dotenv from 'dotenv';
+import { GoogleGenAI } from '@google/genai';
+import { createPool, db } from './src/db/index.ts';
+import * as schema from './src/db/schema.ts';
+import { sendEmail } from './src/services/emailService.ts';
+import { eq, desc, gte, sql, isNull, isNotNull } from 'drizzle-orm';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const MATERIAL_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'materials');
+const MATERIALS_METADATA_PATH = path.resolve(__dirname, 'uploads', 'materials-index.json');
+const AUTH_ACCOUNTS_PATH = path.resolve(__dirname, 'uploads', 'auth-accounts.json');
+const STUDENT_TEACHER_QUESTIONS_PATH = path.resolve(__dirname, 'uploads', 'student-teacher-questions.json');
+const MAX_MATERIAL_FILE_SIZE = 2 * 1024 * 1024 * 1024;
+const AUTH_SESSION_COOKIE = 'highstudy_session';
+const AUTH_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const ALLOWED_ACCOUNT_ROLES = new Set<UserRole>([
+  'STUDENT', 'TEACHER', 'PARENT', 'BRANCH_ADMIN', 'INSTITUTE_ADMIN',
+]);
+const ADMIN_ROLES = new Set<UserRole>(['SUPER_ADMIN', 'INSTITUTE_ADMIN', 'BRANCH_ADMIN']);
+const MATERIAL_TYPES = new Set<StudyMaterial['type']>([
+  'PDF_NOTE', 'VIDEO_LECTURE', 'FORMULA_SHEET', 'PRACTICE_SET', 'RECORDED_CLASS',
+]);
+const ALLOWED_MATERIAL_EXTENSIONS = new Set([
+  '.pdf', '.doc', '.docx', '.ppt', '.pptx', '.txt', '.csv',
+  '.mp4', '.webm', '.mov', '.mp3', '.m4a', '.wav',
+]);
+
+interface StoredAuthAccount {
+  id: string;
+  loginId: string;
+  passwordSalt: string;
+  passwordHash: string;
+  role: UserRole;
+  branchId?: string;
+  branchName?: string;
+  name: string;
+  email: string;
+  phone: string;
+  createdAt: string;
+  emailVerifiedAt?: string | null;
+  profiles: AuthProfile[];
+}
+
+interface AuthSession {
+  accountId: string;
+  expiresAt: number;
+}
+
+interface CreateAccountPayload {
+  id: string;
+  loginId: string;
+  password: string;
+  role: 'STUDENT' | 'TEACHER' | 'PARENT' | 'BRANCH_ADMIN' | 'INSTITUTE_ADMIN';
+  branchId?: string;
+  branchName?: string;
+  name: string;
+  email: string;
+  phone: string;
+  profiles: AuthProfile[];
+}
+
+const authSessions = new Map<string, AuthSession>();
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+let questionStoreMutation: Promise<void> = Promise.resolve();
+let authAccounts: StoredAuthAccount[] = [];
+
+const normalizeLoginId = (loginId: string): string => loginId.trim().toLowerCase();
+
+const derivePasswordHash = (password: string, salt: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    scrypt(password, salt, 64, (error, derivedKey) => {
+      if (error) reject(error);
+      else resolve(derivedKey.toString('hex'));
+    });
+  });
+
+const isStoredAuthAccount = (value: unknown): value is StoredAuthAccount => {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.id === 'string' &&
+    typeof record.loginId === 'string' &&
+    typeof record.passwordSalt === 'string' &&
+    typeof record.passwordHash === 'string' &&
+    typeof record.role === 'string' &&
+    typeof record.name === 'string' &&
+    typeof record.email === 'string' &&
+    typeof record.phone === 'string' &&
+    typeof record.createdAt === 'string' &&
+    (record.emailVerifiedAt === undefined || record.emailVerifiedAt === null || typeof record.emailVerifiedAt === 'string') &&
+    (record.branchId === undefined || typeof record.branchId === 'string') &&
+    (record.branchName === undefined || typeof record.branchName === 'string') &&
+    Array.isArray(record.profiles) &&
+    record.profiles.every(isAuthProfile);
+};
+
+const isAuthProfile = (value: unknown): value is AuthProfile => {
+  if (typeof value !== 'object' || value === null || !('role' in value) || !('profile' in value)) return false;
+  const record = value as { role: unknown; profile: unknown };
+  return ['STUDENT', 'TEACHER', 'PARENT'].includes(String(record.role)) &&
+    typeof record.profile === 'object' && record.profile !== null &&
+    'userId' in record.profile && typeof record.profile.userId === 'string';
+};
+
+const isFeeBreakdown = (value: unknown): value is FeeComponent[] =>
+  Array.isArray(value) && value.every((component) =>
+    typeof component === 'object' &&
+    component !== null &&
+    'label' in component &&
+    typeof component.label === 'string' &&
+    component.label.trim().length > 0 &&
+    'amount' in component &&
+    typeof component.amount === 'number' &&
+    Number.isInteger(component.amount) &&
+    component.amount >= 0,
+  );
+
+const isClassLevel = (value: unknown): value is ClassLevel =>
+  typeof value === 'string' && CLASS_LEVELS.some((classLevel) => classLevel === value);
+
+const isStudentTeacherQuestionRecord = (value: unknown): value is StudentTeacherQuestion => {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.id === 'string' &&
+    typeof record.studentUserId === 'string' &&
+    typeof record.studentName === 'string' &&
+    typeof record.teacherUserId === 'string' &&
+    typeof record.teacherName === 'string' &&
+    typeof record.subjectName === 'string' &&
+    typeof record.questionText === 'string' &&
+    typeof record.createdAt === 'string' &&
+    (record.answerText === undefined || typeof record.answerText === 'string') &&
+    (record.answeredAt === undefined || typeof record.answeredAt === 'string');
+};
+
+const getTeacherSubjects = (account: StoredAuthAccount): string[] => {
+  const profile = account.profiles.find((item) => item.role === 'TEACHER');
+  if (!profile || profile.role !== 'TEACHER') return [];
+  const assignedSubjects = Array.isArray(profile.profile.assignedSubjects)
+    ? profile.profile.assignedSubjects
+    : [];
+  const assignedBatches = Array.isArray(profile.profile.assignedBatches)
+    ? profile.profile.assignedBatches
+    : [];
+  const batchSubjects = assignedBatches.flatMap((batch) =>
+    typeof batch === 'object' && batch !== null && typeof batch.subjectName === 'string'
+      ? [batch.subjectName]
+      : [],
+  );
+  return [...new Set([
+    ...assignedSubjects,
+    ...batchSubjects,
+    typeof profile.profile.specialization === 'string' ? profile.profile.specialization : '',
+  ].filter((subject): subject is string => typeof subject === 'string')
+    .map((subject) => subject.trim())
+    .filter(Boolean))];
+};
+
+const readStudentTeacherQuestions = async (): Promise<StudentTeacherQuestion[]> => {
+  try {
+    const contents = await readFile(STUDENT_TEACHER_QUESTIONS_PATH, 'utf8');
+    const parsed: unknown = JSON.parse(contents);
+    if (!Array.isArray(parsed) || !parsed.every(isStudentTeacherQuestionRecord)) {
+      throw new Error('Stored student-teacher question data is invalid.');
+    }
+    return parsed;
+  } catch (error) {
+    if (isErrorCode(error, 'ENOENT')) return [];
+    throw error;
+  }
+};
+
+const writeStudentTeacherQuestions = async (questions: StudentTeacherQuestion[]): Promise<void> => {
+  await mkdir(path.dirname(STUDENT_TEACHER_QUESTIONS_PATH), { recursive: true });
+  const temporaryPath = `${STUDENT_TEACHER_QUESTIONS_PATH}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporaryPath, JSON.stringify(questions), { flag: 'wx' });
+    await rename(temporaryPath, STUDENT_TEACHER_QUESTIONS_PATH);
+  } catch (error) {
+    try {
+      await rm(temporaryPath, { force: true });
+    } catch (cleanupError) {
+      console.error('Failed to clean up temporary student-teacher question data:', cleanupError);
+    }
+    throw error;
+  }
+};
+
+const updateStudentTeacherQuestions = async (
+  update: (questions: StudentTeacherQuestion[]) => StudentTeacherQuestion[],
+): Promise<StudentTeacherQuestion[]> => {
+  let updatedQuestions: StudentTeacherQuestion[] = [];
+  const operation = questionStoreMutation.then(async () => {
+    updatedQuestions = update(await readStudentTeacherQuestions());
+    await writeStudentTeacherQuestions(updatedQuestions);
+  });
+  questionStoreMutation = operation.catch(() => undefined);
+  await operation;
+  return updatedQuestions;
+};
+
+const isCreateAccountPayload = (value: unknown): value is CreateAccountPayload => {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.id === 'string' &&
+    typeof record.loginId === 'string' &&
+    /^[a-zA-Z0-9._-]{3,64}$/.test(record.loginId) &&
+    typeof record.password === 'string' &&
+    record.password.length >= 8 &&
+    record.password.length <= 128 &&
+    typeof record.role === 'string' &&
+    ALLOWED_ACCOUNT_ROLES.has(record.role as UserRole) &&
+    typeof record.name === 'string' &&
+    typeof record.email === 'string' &&
+    typeof record.phone === 'string' &&
+    (record.branchId === undefined || typeof record.branchId === 'string') &&
+    (record.branchName === undefined || typeof record.branchName === 'string') &&
+    Array.isArray(record.profiles) &&
+    record.profiles.every(isAuthProfile) &&
+    (record.role === 'BRANCH_ADMIN' || record.role === 'INSTITUTE_ADMIN'
+      ? record.profiles.length === 0
+      : record.profiles.some((profile) => profile.role === record.role && profile.profile.userId === record.id));
+};
+
+const readAuthAccounts = async (): Promise<StoredAuthAccount[]> => {
+  try {
+    const contents = await readFile(AUTH_ACCOUNTS_PATH, 'utf8');
+    const parsed: unknown = JSON.parse(contents);
+    if (!Array.isArray(parsed) || !parsed.every(isStoredAuthAccount)) {
+      throw new Error('Stored account data is invalid.');
+    }
+    return parsed;
+  } catch (error) {
+    if (isErrorCode(error, 'ENOENT')) return [];
+    throw error;
+  }
+};
+
+const writeAuthAccounts = async (accounts: StoredAuthAccount[]): Promise<void> => {
+  await mkdir(path.dirname(AUTH_ACCOUNTS_PATH), { recursive: true });
+  const temporaryPath = `${AUTH_ACCOUNTS_PATH}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporaryPath, JSON.stringify(accounts), { flag: 'wx' });
+    await rename(temporaryPath, AUTH_ACCOUNTS_PATH);
+  } catch (error) {
+    try {
+      await rm(temporaryPath, { force: true });
+    } catch (cleanupError) {
+      console.error('Failed to clean up temporary account data:', cleanupError);
+    }
+    throw error;
+  }
+};
+
+const createStoredAccount = async (
+  account: Omit<StoredAuthAccount, 'passwordSalt' | 'passwordHash'>,
+  password: string,
+): Promise<StoredAuthAccount> => {
+  const passwordSalt = randomBytes(16).toString('hex');
+  return {
+    ...account,
+    passwordSalt,
+    passwordHash: await derivePasswordHash(password, passwordSalt),
+  };
+};
+
+const toAuthenticatedAccount = (account: StoredAuthAccount): AuthenticatedAccount => {
+  const user: User = {
+    id: account.id,
+    loginId: account.loginId,
+    name: account.name,
+    email: account.email,
+    phone: account.phone,
+    role: account.role,
+    branchId: account.branchId,
+    branchName: account.branchName,
+    isActive: true,
+    createdAt: account.createdAt,
+    updatedAt: account.createdAt,
+  };
+  return { user, profiles: account.profiles };
+};
+
+const getSessionAccount = (req: Request): StoredAuthAccount | undefined => {
+  const cookie = req.headers.cookie?.split(';')
+    .map((value) => value.trim())
+    .find((value) => value.startsWith(`${AUTH_SESSION_COOKIE}=`));
+  const sessionId = cookie?.slice(AUTH_SESSION_COOKIE.length + 1);
+  if (!sessionId) return undefined;
+  const session = authSessions.get(sessionId);
+  if (!session) return undefined;
+  if (session.expiresAt <= Date.now()) {
+    authSessions.delete(sessionId);
+    return undefined;
+  }
+  return authAccounts.find((account) => account.id === session.accountId);
+};
+
+const requireSuperAdmin = (
+  req: Request,
+  res: Response,
+): StoredAuthAccount | undefined => {
+  const account = getSessionAccount(req);
+  if (!account) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return undefined;
+  }
+  if (account.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Super Admin access is required.' });
+    return undefined;
+  }
+  return account;
+};
+
+const setAuthCookie = (res: Response, sessionId: string): void => {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.setHeader(
+    'Set-Cookie',
+    `${AUTH_SESSION_COOKIE}=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${AUTH_SESSION_TTL_MS / 1000}${secure}`,
+  );
+};
+
+const isStudyMaterialRecord = (value: unknown): value is StudyMaterial => {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.id === 'string' &&
+    typeof record.title === 'string' &&
+    typeof record.description === 'string' &&
+    (record.classLevel === undefined || typeof record.classLevel === 'string') &&
+    typeof record.subjectId === 'string' &&
+    typeof record.subjectName === 'string' &&
+    typeof record.chapterId === 'string' &&
+    typeof record.chapterName === 'string' &&
+    Array.isArray(record.batchIds) &&
+    record.batchIds.every((batchId) => typeof batchId === 'string') &&
+    typeof record.type === 'string' &&
+    MATERIAL_TYPES.has(record.type as StudyMaterial['type']) &&
+    typeof record.fileUrl === 'string' &&
+    (record.fileSizeBytes === undefined ||
+      (typeof record.fileSizeBytes === 'number' && Number.isFinite(record.fileSizeBytes) && record.fileSizeBytes >= 0)) &&
+    (record.durationMinutes === undefined ||
+      (typeof record.durationMinutes === 'number' && Number.isFinite(record.durationMinutes))) &&
+    typeof record.uploaderTeacherName === 'string' &&
+    (record.uploaderUserId === undefined || typeof record.uploaderUserId === 'string') &&
+    typeof record.uploadedAt === 'string' &&
+    typeof record.downloadCount === 'number' &&
+    Number.isFinite(record.downloadCount);
+};
+
+const isErrorCode = (error: unknown, code: string): boolean =>
+  typeof error === 'object' && error !== null && 'code' in error && error.code === code;
+
+
+type OtpPurpose = 'EMAIL_VERIFICATION' | 'PASSWORD_RESET';
+const OTP_EXPIRY_MINUTES = 10;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RESEND_SECONDS = 60;
+
+const createOtpHash = (accountId: string, purpose: OtpPurpose, code: string): string => {
+  const secret = process.env.OTP_HMAC_SECRET;
+  if (!secret || secret.length < 32) {
+    throw new Error('OTP_HMAC_SECRET is missing or too short.');
+  }
+  return createHmac('sha256', secret)
+    .update(`${accountId}:${purpose}:${code}`)
+    .digest('hex');
+};
+
+const safeEqualHex = (left: string, right: string): boolean => {
+  if (!/^[a-f0-9]{64}$/i.test(left) || !/^[a-f0-9]{64}$/i.test(right)) return false;
+  const leftBuffer = Buffer.from(left, 'hex');
+  const rightBuffer = Buffer.from(right, 'hex');
+  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+};
+
+const escapeHtml = (value: string): string => value
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;');
+
+/** Stores a purpose-bound OTP before sending it. The raw code is never persisted. */
+const issueOtpEmail = async (account: StoredAuthAccount, purpose: OtpPurpose): Promise<boolean> => {
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
+  const codeHash = createOtpHash(account.id, purpose, code);
+  const pool = createPool();
+  let otpId = '';
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Serialize OTP issuance for this account and purpose, including the first request.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [account.id, purpose]);
+    const recent = await client.query(
+      `SELECT id FROM auth_otps
+       WHERE account_id = $1 AND purpose = $2
+         AND created_at > NOW() - ($3::int * INTERVAL '1 second')
+       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+      [account.id, purpose, OTP_RESEND_SECONDS],
+    );
+    if (recent.rowCount) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    await client.query(
+      `UPDATE auth_otps SET consumed_at = NOW()
+       WHERE account_id = $1 AND purpose = $2 AND consumed_at IS NULL`,
+      [account.id, purpose],
+    );
+    otpId = randomUUID();
+    await client.query(
+      `INSERT INTO auth_otps
+       (id, account_id, email, purpose, code_hash, expires_at, attempts, max_attempts, consumed_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, NOW() + ($6::int * INTERVAL '1 minute'), 0, $7, NULL, NOW())`,
+      [otpId, account.id, account.email, purpose, codeHash, OTP_EXPIRY_MINUTES, OTP_MAX_ATTEMPTS],
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  const subject = purpose === 'EMAIL_VERIFICATION'
+    ? 'Verify your HighStudy email address'
+    : 'Reset your HighStudy password';
+  const action = purpose === 'EMAIL_VERIFICATION' ? 'verify your email address' : 'reset your password';
+  try {
+    await sendEmail({
+      to: account.email,
+      subject,
+      text: `Hello ${account.name},\n\nYour HighStudy code to ${action} is ${code}. It expires in ${OTP_EXPIRY_MINUTES} minutes. If you did not request this, you can ignore this email.`,
+      html: `<p>Hello ${escapeHtml(account.name)},</p><p>Your HighStudy code to ${action} is:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>This code expires in ${OTP_EXPIRY_MINUTES} minutes. If you did not request this, you can ignore this email.</p>`,
+    });
+    return true;
+  } catch (error) {
+    console.error('OTP email delivery failed:', error);
+    // Invalidate the undelivered code so it cannot be used or confused with a later resend.
+    await pool.query('UPDATE auth_otps SET consumed_at = NOW() WHERE id = $1 AND consumed_at IS NULL', [otpId])
+      .catch((cleanupError) => console.error('Could not invalidate undelivered OTP:', cleanupError));
+    return false;
+  }
+};
+
+const verifyOtpCode = async (
+  account: StoredAuthAccount,
+  purpose: OtpPurpose,
+  code: string,
+): Promise<'VALID' | 'INVALID' | 'EXPIRED' | 'LOCKED'> => {
+  const pool = createPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(
+      `SELECT id, code_hash, expires_at, attempts, max_attempts
+       FROM auth_otps
+       WHERE account_id = $1 AND purpose = $2 AND consumed_at IS NULL
+       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+      [account.id, purpose],
+    );
+    const otp = result.rows[0];
+    if (!otp) {
+      await client.query('COMMIT');
+      return 'INVALID';
+    }
+    if (Number(otp.attempts) >= Number(otp.max_attempts)) {
+      await client.query('UPDATE auth_otps SET consumed_at = NOW() WHERE id = $1', [otp.id]);
+      await client.query('COMMIT');
+      return 'LOCKED';
+    }
+    if (new Date(otp.expires_at).getTime() <= Date.now()) {
+      await client.query('UPDATE auth_otps SET consumed_at = NOW() WHERE id = $1', [otp.id]);
+      await client.query('COMMIT');
+      return 'EXPIRED';
+    }
+    const candidateHash = createOtpHash(account.id, purpose, code);
+    if (!safeEqualHex(String(otp.code_hash), candidateHash)) {
+      const nextAttempts = Number(otp.attempts) + 1;
+      await client.query(
+        `UPDATE auth_otps SET attempts = $2, consumed_at = CASE WHEN $2 >= max_attempts THEN NOW() ELSE consumed_at END WHERE id = $1`,
+        [otp.id, nextAttempts],
+      );
+      await client.query('COMMIT');
+      return nextAttempts >= Number(otp.max_attempts) ? 'LOCKED' : 'INVALID';
+    }
+    await client.query('UPDATE auth_otps SET consumed_at = NOW() WHERE id = $1', [otp.id]);
+    await client.query('COMMIT');
+    return 'VALID';
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+const findAuthAccount = (loginIdValue: unknown, roleValue: unknown): StoredAuthAccount | undefined => {
+  if (typeof loginIdValue !== 'string' || typeof roleValue !== 'string') return undefined;
+  const loginId = normalizeLoginId(loginIdValue);
+  const role = roleValue.toUpperCase() as UserRole;
+  if (!loginId || !['SUPER_ADMIN', 'STUDENT', 'TEACHER', 'PARENT', 'BRANCH_ADMIN', 'INSTITUTE_ADMIN'].includes(role)) return undefined;
+  return authAccounts.find((account) => account.loginId === loginId && account.role === role);
+};
+
+const saveAuthAccounts = async (updatedAccounts: StoredAuthAccount[]): Promise<void> => {
+  await writeAuthAccounts(updatedAccounts);
+  authAccounts = updatedAccounts;
+};
+
+const readSharedMaterials = async (): Promise<{ materials: StudyMaterial[]; initialized: boolean }> => {
+  try {
+    const contents = await readFile(MATERIALS_METADATA_PATH, 'utf8');
+    const parsed: unknown = JSON.parse(contents);
+    if (!Array.isArray(parsed) || !parsed.every(isStudyMaterialRecord)) {
+      throw new Error('Stored study material metadata is invalid.');
+    }
+    return { materials: parsed, initialized: true };
+  } catch (error) {
+    if (isErrorCode(error, 'ENOENT')) return { materials: [], initialized: false };
+    throw error;
+  }
+};
+
+const writeSharedMaterials = async (materials: StudyMaterial[]): Promise<void> => {
+  await mkdir(path.dirname(MATERIALS_METADATA_PATH), { recursive: true });
+  const temporaryPath = `${MATERIALS_METADATA_PATH}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporaryPath, JSON.stringify(materials), { flag: 'wx' });
+    await rename(temporaryPath, MATERIALS_METADATA_PATH);
+  } catch (error) {
+    try {
+      await rm(temporaryPath, { force: true });
+    } catch (cleanupError) {
+      console.error('Failed to clean up temporary materials metadata:', cleanupError);
+    }
+    throw error;
+  }
+};
+
+let sharedMaterialsUpdateQueue: Promise<void> = Promise.resolve();
+const updateSharedMaterials = async (
+  update: (materials: StudyMaterial[]) => StudyMaterial[],
+): Promise<StudyMaterial[]> => {
+  const operation = sharedMaterialsUpdateQueue.then(async () => {
+    const current = await readSharedMaterials();
+    const updated = update(current.materials);
+    await writeSharedMaterials(updated);
+    return updated;
+  });
+  sharedMaterialsUpdateQueue = operation.then(() => undefined, () => undefined);
+  return operation;
+};
+
+const initializeAuthStore = async (): Promise<void> => {
+  authAccounts = await readAuthAccounts();
+  if (authAccounts.some((account) => account.role === 'SUPER_ADMIN')) return;
+
+  const loginId = process.env.SUPER_ADMIN_LOGIN_ID?.trim();
+  const password = process.env.SUPER_ADMIN_PASSWORD;
+  if (!loginId || !password) {
+    console.warn('No Super Admin account exists. Set SUPER_ADMIN_LOGIN_ID and SUPER_ADMIN_PASSWORD in .env, then restart.');
+    return;
+  }
+  const isValidLoginId = /^[a-zA-Z0-9._-]{3,64}$/.test(loginId) ||
+    (loginId.length <= 64 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(loginId));
+  if (!isValidLoginId || password.length < 8 || password.length > 128) {
+    throw new Error('Initial Super Admin credentials are invalid; use a 3-64 character ID or a valid email address, and an 8-128 character password.');
+  }
+
+  const normalizedLoginId = normalizeLoginId(loginId);
+  const account = await createStoredAccount({
+    id: `user-${randomUUID()}`,
+    loginId: normalizedLoginId,
+    role: 'SUPER_ADMIN',
+    name: 'Super Admin',
+    email: normalizedLoginId.includes('@') ? normalizedLoginId : `${normalizedLoginId}@learning-space.local`,
+    phone: '',
+    createdAt: new Date().toISOString(),
+    profiles: [],
+  }, password);
+  authAccounts = [...authAccounts, account];
+  await writeAuthAccounts(authAccounts);
+  console.log(`Initialized Super Admin account "${normalizedLoginId}".`);
+};
+
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// -------------------------------------------------------------------
+// REST API ROUTES (/api/*)
+// -------------------------------------------------------------------
+
+// -------------------------------------------------------------------
+// SHARED FILE SYSTEM — FOLDER APIs
+// -------------------------------------------------------------------
+
+const getFileFolderAccessContext = async (actor: StoredAuthAccount) => {
+  const branchIds = new Set<string>();
+  const batchIds = new Set<string>();
+
+  if (actor.role === 'SUPER_ADMIN') {
+    return { branchIds, batchIds, isSuperAdmin: true };
+  }
+
+  if (actor.role === 'BRANCH_ADMIN' && actor.branchId) {
+    branchIds.add(actor.branchId);
+  }
+
+  if (actor.role === 'TEACHER') {
+    const profile = actor.profiles.find((item) => item.role === 'TEACHER');
+    if (profile?.role === 'TEACHER' && profile.profile.userId === actor.id) {
+      for (const id of profile.profile.assignedBranchIds || []) {
+        branchIds.add(id);
+      }
+    }
+    const authorized = await getAuthorizedBatchIds(actor);
+    for (const id of authorized) batchIds.add(id);
+  }
+
+  if (actor.role === 'STUDENT') {
+    const profile = actor.profiles.find((item) => item.role === 'STUDENT');
+    if (profile?.role === 'STUDENT' && profile.profile.userId === actor.id) {
+      const [student] = await db.select()
+        .from(schema.students)
+        .where(eq(schema.students.id, profile.profile.id))
+        .limit(1);
+
+      if (student && student.userId === actor.id && !student.deletedAt &&
+          student.status !== 'DELETED') {
+        if (student.branchId) branchIds.add(student.branchId);
+      }
+    }
+    const authorized = await getAuthorizedBatchIds(actor);
+    for (const id of authorized) batchIds.add(id);
+  }
+
+  return { branchIds, batchIds, isSuperAdmin: false };
+};
+
+const canViewFileFolder = (
+  folder: typeof schema.fileFolders.$inferSelect,
+  actor: StoredAuthAccount,
+  shares: typeof schema.fileShares.$inferSelect[],
+  access: Awaited<ReturnType<typeof getFileFolderAccessContext>>,
+): boolean => {
+  if (actor.role === 'PARENT') return false;
+  if (folder.deletedAt) return false;
+  if (folder.ownerUserId === actor.id) return true;
+  if (access.isSuperAdmin) return true;
+
+  if (actor.role === 'BRANCH_ADMIN' &&
+      !!actor.branchId && folder.branchId === actor.branchId) {
+    return true;
+  }
+
+  return shares.some((share) => {
+    if (!share.isActive || share.resourceType !== 'FOLDER' ||
+        share.resourceId !== folder.id ||
+        (share.expiresAt && share.expiresAt.getTime() <= Date.now())) {
+      return false;
+    }
+
+    if (share.targetType === 'USER') {
+      return share.targetId === actor.id;
+    }
+
+
+    if (share.targetType === 'ROLE') {
+      return share.targetId === actor.role;
+    }
+
+    if (share.targetType === 'BRANCH') {
+      return access.branchIds.has(share.targetId);
+    }
+
+    if (share.targetType === 'BATCH') {
+      return access.batchIds.has(share.targetId);
+    }
+
+    return false;
+  });
+};
+
+app.get('/api/files/folders', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  if (actor.role === 'PARENT') {
+    res.status(403).json({ error: 'Parent accounts do not have file-system access.' });
+    return;
+  }
+
+  try {
+    const access = await getFileFolderAccessContext(actor);
+    const [folders, shares] = await Promise.all([
+      db.select().from(schema.fileFolders),
+      db.select().from(schema.fileShares),
+    ]);
+
+    const visibleFolders = folders
+      .filter((folder) => canViewFileFolder(folder, actor, shares, access))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    res.json(visibleFolders);
+  } catch (error) {
+    console.error('List shared file folders error:', error);
+    res.status(500).json({ error: 'Unable to load folders.' });
+  }
+});
+
+app.post('/api/files/folders', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const requestedBranchId = typeof req.body?.branchId === 'string'
+      ? req.body.branchId.trim()
+      : '';
+    const parentFolderId = typeof req.body?.parentFolderId === 'string'
+      ? req.body.parentFolderId.trim()
+      : '';
+    const requestedBatchId = typeof req.body?.batchId === 'string'
+      ? req.body.batchId.trim()
+      : '';
+
+    if (!name || name.length > 120) {
+      res.status(400).json({ error: 'Folder name must contain 1 to 120 characters.' });
+      return;
+    }
+
+    if (actor.role === 'PARENT') {
+      res.status(403).json({ error: 'Parent accounts cannot create shared folders.' });
+      return;
+    }
+
+    let branchId: string | null = null;
+    let instituteId: string | null = null;
+
+    if (actor.role === 'BRANCH_ADMIN') {
+      if (!actor.branchId) {
+        res.status(403).json({ error: 'Your account has no assigned branch.' });
+        return;
+      }
+      if (requestedBranchId && requestedBranchId !== actor.branchId) {
+        res.status(403).json({ error: 'You cannot create folders in another branch.' });
+        return;
+      }
+      branchId = actor.branchId;
+    } else if (actor.role === 'TEACHER') {
+      const profile = actor.profiles.find((item) => item.role === 'TEACHER');
+      const assignedBranchIds = profile?.role === 'TEACHER' &&
+        profile.profile.userId === actor.id
+        ? new Set(profile.profile.assignedBranchIds || [])
+        : new Set<string>();
+
+      if (requestedBranchId && !assignedBranchIds.has(requestedBranchId)) {
+        res.status(403).json({ error: 'You are not assigned to this branch.' });
+        return;
+      }
+      branchId = requestedBranchId || null;
+    } else if (actor.role === 'STUDENT' && requestedBranchId) {
+      res.status(403).json({ error: 'Students can create personal folders only.' });
+      return;
+    } else if (actor.role === 'INSTITUTE_ADMIN' && requestedBranchId) {
+      res.status(403).json({
+        error: 'Institute-wide folder access requires a verified institute assignment.',
+      });
+      return;
+    }
+
+    let batchShareId: string | null = null;
+
+    if (requestedBatchId) {
+      if (!['SUPER_ADMIN', 'BRANCH_ADMIN', 'TEACHER'].includes(actor.role)) {
+        res.status(403).json({
+          error: 'Only Super Admin, Branch Admin, or an assigned Teacher can create batch folders.',
+        });
+        return;
+      }
+
+      if (parentFolderId) {
+        res.status(400).json({
+          error: 'A batch root folder must be created without a parent folder.',
+        });
+        return;
+      }
+
+      const [selectedBatch] = await db.select()
+        .from(schema.batches)
+        .where(eq(schema.batches.id, requestedBatchId))
+        .limit(1);
+
+      if (!selectedBatch) {
+        res.status(404).json({ error: 'The selected batch was not found.' });
+        return;
+      }
+
+      if (actor.role === 'BRANCH_ADMIN' &&
+          selectedBatch.branchId !== actor.branchId) {
+        res.status(403).json({
+          error: 'You cannot create a folder for a batch outside your branch.',
+        });
+        return;
+      }
+
+      if (actor.role === 'TEACHER') {
+        const authorizedBatchIds = await getAuthorizedBatchIds(actor);
+
+        if (!authorizedBatchIds.has(selectedBatch.id)) {
+          res.status(403).json({
+            error: 'You are not assigned to the selected batch.',
+          });
+          return;
+        }
+      }
+
+      if (requestedBranchId &&
+          requestedBranchId !== selectedBatch.branchId) {
+        res.status(400).json({
+          error: 'The selected batch does not belong to the requested branch.',
+        });
+        return;
+      }
+
+      if (branchId && branchId !== selectedBatch.branchId) {
+        res.status(400).json({
+          error: 'The selected batch belongs to a different branch.',
+        });
+        return;
+      }
+
+      branchId = selectedBatch.branchId;
+      batchShareId = selectedBatch.id;
+    }
+
+    if (branchId) {
+      const [branch] = await db.select()
+        .from(schema.branches)
+        .where(eq(schema.branches.id, branchId))
+        .limit(1);
+
+      if (!branch) {
+        res.status(403).json({ error: 'The selected branch does not exist.' });
+        return;
+      }
+      instituteId = branch.instituteId;
+    }
+
+    if (parentFolderId) {
+      const [parent] = await db.select()
+        .from(schema.fileFolders)
+        .where(eq(schema.fileFolders.id, parentFolderId))
+        .limit(1);
+
+      if (!parent || parent.deletedAt) {
+        res.status(404).json({ error: 'Parent folder was not found.' });
+        return;
+      }
+
+      const isOwner = parent.ownerUserId === actor.id;
+      const isSuperAdmin = actor.role === 'SUPER_ADMIN';
+      const isBranchAdmin = actor.role === 'BRANCH_ADMIN' &&
+        !!actor.branchId && parent.branchId === actor.branchId;
+
+      if (!isOwner && !isSuperAdmin && !isBranchAdmin) {
+        res.status(403).json({
+          error: 'You can create a subfolder only inside a folder you own or manage.',
+        });
+        return;
+      }
+
+      if (branchId && parent.branchId !== branchId) {
+        res.status(400).json({ error: 'The parent folder belongs to a different branch.' });
+        return;
+      }
+
+      if (!branchId) {
+        branchId = parent.branchId;
+        instituteId = parent.instituteId;
+      }
+    }
+
+    // Each batch can have only one active root folder.
+    if (batchShareId) {
+      const existingBatchShares = await db.select()
+        .from(schema.fileShares)
+        .where(eq(schema.fileShares.targetId, batchShareId));
+
+      const existingFolderIds = new Set(
+        existingBatchShares
+          .filter((share) =>
+            share.isActive &&
+            share.resourceType === 'FOLDER' &&
+            share.targetType === 'BATCH' &&
+            (!share.expiresAt || share.expiresAt.getTime() > Date.now()),
+          )
+          .map((share) => share.resourceId),
+      );
+
+      const existingBatchRoot = await db.select()
+        .from(schema.fileFolders);
+
+      const duplicate = existingBatchRoot.some((folder) =>
+        existingFolderIds.has(folder.id) &&
+        !folder.deletedAt &&
+        !folder.parentFolderId,
+      );
+
+      if (duplicate) {
+        res.status(409).json({
+          error: 'This batch already has an active root folder.',
+        });
+        return;
+      }
+    }
+
+    const folderId = randomUUID();
+
+    await db.insert(schema.fileFolders).values({
+      id: folderId,
+      name,
+      parentFolderId: parentFolderId || null,
+      instituteId,
+      branchId,
+      ownerUserId: actor.id,
+      ownerRole: actor.role,
+      createdByUserId: actor.id,
+    });
+
+    if (batchShareId) {
+      await db.insert(schema.fileShares).values({
+        id: randomUUID(),
+        resourceType: 'FOLDER',
+        resourceId: folderId,
+        targetType: 'BATCH',
+        targetId: batchShareId,
+        permission: 'VIEW',
+        createdByUserId: actor.id,
+        isActive: true,
+      });
+    }
+
+    const [createdFolder] = await db.select()
+      .from(schema.fileFolders)
+      .where(eq(schema.fileFolders.id, folderId))
+      .limit(1);
+
+    res.status(201).json(createdFolder);
+  } catch (error) {
+    console.error('Create shared file folder error:', error);
+    res.status(500).json({ error: 'Unable to create folder.' });
+  }
+});
+app.get('/api/auth/status', (_req: Request, res: Response) => {
+  res.json({ superAdminConfigured: authAccounts.some((account) => account.role === 'SUPER_ADMIN') });
+});
+
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  const loginId = typeof req.body.loginId === 'string' ? normalizeLoginId(req.body.loginId) : '';
+  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  const requestedRole = typeof req.body.role === 'string' ? req.body.role : '';
+  const acceptedRoles: UserRole[] = requestedRole === 'ADMIN'
+    ? ['INSTITUTE_ADMIN', 'BRANCH_ADMIN']
+    : ['SUPER_ADMIN', 'TEACHER', 'STUDENT', 'PARENT'].includes(requestedRole)
+      ? [requestedRole as UserRole]
+      : [];
+  if (!loginId || !password || password.length > 128 || acceptedRoles.length === 0) {
+    res.status(400).json({ error: 'Choose an account type and enter your login ID and password.' });
+    return;
+  }
+
+  const clientKey = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const attempts = loginAttempts.get(clientKey);
+  if (attempts && attempts.resetAt > now && attempts.count >= 10) {
+    res.status(429).json({ error: 'Too many sign-in attempts. Wait 15 minutes and try again.' });
+    return;
+  }
+  if (!attempts || attempts.resetAt <= now) {
+    loginAttempts.set(clientKey, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  } else {
+    attempts.count += 1;
+  }
+
+  try {
+    const account = authAccounts.find((item) => item.loginId === loginId && acceptedRoles.includes(item.role));
+    const candidateHash = await derivePasswordHash(password, account?.passwordSalt || 'highstudy-invalid-login');
+    const candidate = Buffer.from(candidateHash, 'hex');
+    const expected = account ? Buffer.from(account.passwordHash, 'hex') : Buffer.alloc(0);
+    if (!account || candidate.length !== expected.length || !timingSafeEqual(candidate, expected)) {
+      res.status(401).json({ error: 'Invalid login ID or password.' });
+      return;
+    }
+
+    // Archived students must not be allowed to sign in.
+    if (account.role === 'STUDENT') {
+      const studentProfile = account.profiles.find(
+        (profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
+          profile.role === 'STUDENT',
+      );
+
+      if (studentProfile) {
+        const studentRecord = (await db
+          .select()
+          .from(schema.students)
+          .where(eq(schema.students.id, studentProfile.profile.id))
+          .limit(1))[0];
+
+        if (studentRecord?.deletedAt) {
+          res.status(403).json({
+            error: 'Your student account is archived. Please contact your administrator.',
+            code: 'STUDENT_ARCHIVED',
+          });
+          return;
+        }
+      }
+    }
+
+    loginAttempts.delete(clientKey);
+    const sessionId = randomBytes(32).toString('hex');
+    authSessions.set(sessionId, { accountId: account.id, expiresAt: now + AUTH_SESSION_TTL_MS });
+    setAuthCookie(res, sessionId);
+    res.json(toAuthenticatedAccount(account));
+  } catch (error) {
+    console.error('Sign-in failed:', error);
+    res.status(500).json({ error: 'Could not sign in. Please try again.' });
+  }
+});
+
+app.get('/api/auth/session', (req: Request, res: Response) => {
+  const account = getSessionAccount(req);
+  if (!account) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+  res.json(toAuthenticatedAccount(account));
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const cookie = req.headers.cookie?.split(';')
+    .map((value) => value.trim())
+    .find((value) => value.startsWith(`${AUTH_SESSION_COOKIE}=`));
+  const sessionId = cookie?.slice(AUTH_SESSION_COOKIE.length + 1);
+  if (sessionId) authSessions.delete(sessionId);
+  res.setHeader('Set-Cookie', `${AUTH_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+  res.json({ success: true });
+});
+
+
+app.post('/api/auth/verify-email', async (req: Request, res: Response) => {
+  const account = findAuthAccount(req.body?.loginId, req.body?.role);
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  if (!account || !ALLOWED_ACCOUNT_ROLES.has(account.role) || !/^\d{6}$/.test(code)) {
+    res.status(400).json({ error: 'Enter a valid login ID, account type, and 6-digit verification code.' });
+    return;
+  }
+  if (account.emailVerifiedAt) {
+    res.json({ success: true, message: 'Email address is already verified.' });
+    return;
+  }
+  try {
+    const result = await verifyOtpCode(account, 'EMAIL_VERIFICATION', code);
+    if (result !== 'VALID') {
+      const messages = {
+        INVALID: 'The verification code is incorrect.',
+        EXPIRED: 'The verification code has expired. Request a new code.',
+        LOCKED: 'Too many incorrect attempts. Request a new code.',
+      };
+      res.status(400).json({ error: messages[result], code: result });
+      return;
+    }
+    const updatedAccounts = authAccounts.map((item) => item.id === account.id
+      ? { ...item, emailVerifiedAt: new Date().toISOString() }
+      : item);
+    await saveAuthAccounts(updatedAccounts);
+    res.json({ success: true, message: 'Email address verified. You can now sign in.' });
+  } catch (error) {
+    console.error('Email verification failed:', error);
+    res.status(500).json({ error: 'Could not verify the email address. Please try again.' });
+  }
+});
+
+app.post('/api/auth/resend-verification', async (req: Request, res: Response) => {
+  const account = findAuthAccount(req.body?.loginId, req.body?.role);
+  if (!account || !ALLOWED_ACCOUNT_ROLES.has(account.role)) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  if (account.emailVerifiedAt) {
+    res.json({ success: true, message: 'Email address is already verified.' });
+    return;
+  }
+  try {
+    const sent = await issueOtpEmail(account, 'EMAIL_VERIFICATION');
+    if (!sent) {
+      res.status(429).json({ error: 'A code was sent recently or email delivery failed. Wait 60 seconds before trying again.' });
+      return;
+    }
+    res.json({ success: true, message: 'A verification code has been sent to your registered email address.' });
+  } catch (error) {
+    console.error('Could not issue verification code:', error);
+    res.status(503).json({ error: 'Verification email is temporarily unavailable. Your account remains unverified; try again later.' });
+  }
+});
+
+app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+  const account = findAuthAccount(req.body?.loginId, req.body?.role);
+  // Keep the response generic to avoid disclosing which login IDs exist.
+  if (account) {
+    try {
+      const sent = await issueOtpEmail(account, 'PASSWORD_RESET');
+      if (!sent) {
+        res.status(429).json({ error: 'A reset code was recently requested or email delivery failed. Wait 60 seconds and try again.' });
+        return;
+      }
+    } catch (error) {
+      console.error('Could not issue password reset code:', error);
+      res.status(503).json({ error: 'Password reset email is temporarily unavailable. Try again later.' });
+      return;
+    }
+  }
+  res.json({ success: true, message: 'If the account details are valid, a password reset code will be sent to its registered email address.' });
+});
+
+app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
+  const account = findAuthAccount(req.body?.loginId, req.body?.role);
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!account || !/^\d{6}$/.test(code) || newPassword.length < 8 || newPassword.length > 128) {
+    res.status(400).json({ error: 'Enter valid account details, a 6-digit code, and a new password of 8-128 characters.' });
+    return;
+  }
+  try {
+    const result = await verifyOtpCode(account, 'PASSWORD_RESET', code);
+    if (result !== 'VALID') {
+      const messages = {
+        INVALID: 'The reset code is incorrect.',
+        EXPIRED: 'The reset code has expired. Request a new code.',
+        LOCKED: 'Too many incorrect attempts. Request a new code.',
+      };
+      res.status(400).json({ error: messages[result], code: result });
+      return;
+    }
+    const passwordSalt = randomBytes(16).toString('hex');
+    const passwordHash = await derivePasswordHash(newPassword, passwordSalt);
+    const updatedAccounts = authAccounts.map((item) => item.id === account.id
+      ? { ...item, passwordSalt, passwordHash, emailVerifiedAt: item.emailVerifiedAt || new Date().toISOString() }
+      : item);
+    await saveAuthAccounts(updatedAccounts);
+    for (const [sessionId, session] of authSessions) {
+      if (session.accountId === account.id) authSessions.delete(sessionId);
+    }
+    res.json({ success: true, message: 'Password reset successfully. Sign in with your new password.' });
+  } catch (error) {
+    console.error('Password reset failed:', error);
+    res.status(500).json({ error: 'Could not reset the password. Please try again.' });
+  }
+});
+
+app.post('/api/admin/accounts', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to create accounts.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can create accounts.' });
+    return;
+  }
+
+  const payloads: unknown[] = Array.isArray(req.body) ? req.body : [req.body];
+  if (payloads.length === 0 || !payloads.every(isCreateAccountPayload)) {
+    res.status(400).json({ error: 'Account details are invalid. Passwords must contain at least 8 characters.' });
+    return;
+  }
+  const incoming = payloads as CreateAccountPayload[];
+  const loginIds = incoming.map((payload) => normalizeLoginId(payload.loginId));
+  if (new Set(loginIds).size !== loginIds.length) {
+    res.status(409).json({ error: 'Login IDs must be unique.' });
+    return;
+  }
+  if (loginIds.some((loginId) => authAccounts.some((account) => account.loginId === loginId))) {
+    res.status(409).json({ error: 'A login ID is already in use.' });
+    return;
+  }
+  const accountIds = incoming.map((payload) => payload.id);
+  if (new Set(accountIds).size !== accountIds.length ||
+    accountIds.some((id) => authAccounts.some((account) => account.id === id))) {
+    res.status(409).json({ error: 'Account IDs must be unique.' });
+    return;
+  }
+
+  try {
+    const created = await Promise.all(incoming.map((payload, index) => createStoredAccount({
+      id: payload.id,
+      loginId: loginIds[index],
+      role: payload.role,
+      branchId: payload.branchId,
+      branchName: payload.branchName,
+      name: payload.name.trim(),
+      email: payload.email.trim(),
+      phone: payload.phone.trim(),
+      createdAt: new Date().toISOString(),
+      emailVerifiedAt: null,
+      profiles: payload.profiles,
+    }, payload.password)));
+    const updatedAccounts = [...authAccounts, ...created];
+    await saveAuthAccounts(updatedAccounts);
+    const deliveryResults = await Promise.all(created.map(async (account) => {
+      try {
+        return await issueOtpEmail(account, 'EMAIL_VERIFICATION');
+      } catch (emailError) {
+        console.error(`Verification email could not be queued for account ${account.id}:`, emailError);
+        return false;
+      }
+    }));
+    res.status(201).json(created.map((account, index) => ({
+      ...toAuthenticatedAccount(account),
+      verificationEmailSent: deliveryResults[index],
+    })));
+  } catch (error) {
+    console.error('Account creation failed:', error);
+    res.status(500).json({ error: 'Could not create the requested accounts.' });
+  }
+});
+
+// Archive a student (soft delete). Preserve login profile and academic/fee history.
+app.delete('/api/admin/students/:studentId', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to archive students.' });
+    return;
+  }
+
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can archive students.' });
+    return;
+  }
+
+  const { studentId } = req.params;
+  if (!studentId?.trim()) {
+    res.status(400).json({ error: 'A student ID is required.' });
+    return;
+  }
+
+  try {
+    const student = (await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.id, studentId))
+      .limit(1))[0];
+
+    if (!student || student.deletedAt || student.status === 'DELETED') {
+      res.status(404).json({ error: 'Active student not found.' });
+      return;
+    }
+
+    if (actor.role === 'BRANCH_ADMIN' && student.branchId !== actor.branchId) {
+      res.status(404).json({ error: 'Student not found in your branch.' });
+      return;
+    }
+
+    await db
+      .update(schema.students)
+      .set({ deletedAt: new Date() })
+      .where(eq(schema.students.id, studentId));
+
+    // Invalidate sessions for the student's login account without deleting the account.
+    const studentAccountIds = authAccounts
+      .filter((account) =>
+        account.profiles.some((profile) =>
+          profile.role === 'STUDENT' && profile.profile.id === studentId,
+        ),
+      )
+      .map((account) => account.id);
+
+    for (const [sessionId, session] of authSessions) {
+      if (studentAccountIds.includes(session.accountId)) {
+        authSessions.delete(sessionId);
+      }
+    }
+
+    res.json({
+      success: true,
+      message: 'Student moved to Deleted Students.',
+    });
+  } catch (error) {
+    console.error('Student archive failed:', error);
+    res.status(500).json({ error: 'Could not archive the student.' });
+  }
+});
+
+// List archived students for administrators.
+app.get('/api/admin/deleted-students', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Administrator access is required.' });
+    return;
+  }
+
+  try {
+    const records = await db
+      .select()
+      .from(schema.students)
+      .where(isNotNull(schema.students.deletedAt))
+      .orderBy(desc(schema.students.deletedAt));
+
+    const visibleRecords = records.filter((student) =>
+      student.status !== 'DELETED' &&
+      (actor.role !== 'BRANCH_ADMIN' || student.branchId === actor.branchId),
+    );
+
+    res.json(visibleRecords);
+  } catch (error) {
+    console.error('Deleted students fetch failed:', error);
+    res.status(500).json({ error: 'Failed to fetch deleted students.' });
+  }
+});
+
+// Restore an archived student.
+app.patch('/api/admin/students/:studentId/restore', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Administrator access is required.' });
+    return;
+  }
+
+  const { studentId } = req.params;
+  if (!studentId?.trim()) {
+    res.status(400).json({ error: 'A student ID is required.' });
+    return;
+  }
+
+  try {
+    const student = (await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.id, studentId))
+      .limit(1))[0];
+
+    if (!student || !student.deletedAt || student.status === 'DELETED') {
+      res.status(404).json({ error: 'Archived student not found.' });
+      return;
+    }
+
+    if (actor.role === 'BRANCH_ADMIN' && student.branchId !== actor.branchId) {
+      res.status(404).json({ error: 'Student not found in your branch.' });
+      return;
+    }
+
+    await db
+      .update(schema.students)
+      .set({ deletedAt: null })
+      .where(eq(schema.students.id, studentId));
+
+    res.json({
+      success: true,
+      message: 'Student restored successfully.',
+    });
+  } catch (error) {
+    console.error('Student restore failed:', error);
+    res.status(500).json({ error: 'Could not restore the student.' });
+  }
+});
+
+
+// Permanently remove the student's login/profile from the application.
+// Keep the student database row so historical records remain linked.
+app.delete('/api/admin/students/:studentId/permanent', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Administrator access is required.' });
+    return;
+  }
+
+  const { studentId } = req.params;
+  if (!studentId?.trim()) {
+    res.status(400).json({ error: 'A student ID is required.' });
+    return;
+  }
+
+  try {
+    const student = (await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.id, studentId))
+      .limit(1))[0];
+
+    if (!student || !student.deletedAt || student.status === 'DELETED') {
+      res.status(404).json({ error: 'Archived student not found.' });
+      return;
+    }
+
+    if (actor.role === 'BRANCH_ADMIN' && student.branchId !== actor.branchId) {
+      res.status(404).json({ error: 'Student not found in your branch.' });
+      return;
+    }
+
+    const originalAccounts = authAccounts;
+
+    const affectedAccountIds = originalAccounts
+      .filter((account) =>
+        account.profiles.some((profile) =>
+          profile.role === 'STUDENT' && profile.profile.id === studentId,
+        ),
+      )
+      .map((account) => account.id);
+
+    const updatedAccounts = originalAccounts
+      .map((account) => ({
+        ...account,
+        profiles: account.profiles.flatMap((profile): AuthProfile[] => {
+          if (profile.role === 'STUDENT' && profile.profile.id === studentId) {
+            return [];
+          }
+
+          if (profile.role === 'PARENT') {
+            return [{
+              ...profile,
+              profile: {
+                ...profile.profile,
+                linkedStudents: profile.profile.linkedStudents.filter(
+                  (linkedStudent) => linkedStudent.studentId !== studentId,
+                ),
+              },
+            }];
+          }
+
+          return [profile];
+        }),
+      }))
+      .filter((account) =>
+        account.profiles.length > 0 ||
+        account.role === 'SUPER_ADMIN' ||
+        account.role === 'INSTITUTE_ADMIN' ||
+        account.role === 'BRANCH_ADMIN',
+      );
+
+    // Save authentication changes first.
+    await saveAuthAccounts(updatedAccounts);
+
+    try {
+      await db
+        .update(schema.students)
+        .set({ status: 'DELETED' })
+        .where(eq(schema.students.id, studentId));
+    } catch (databaseError) {
+      // Restore authentication data if the database update fails.
+      await saveAuthAccounts(originalAccounts);
+      throw databaseError;
+    }
+
+    // Invalidate sessions for all affected accounts, including shared accounts.
+    for (const [sessionId, session] of authSessions) {
+      if (affectedAccountIds.includes(session.accountId)) {
+        authSessions.delete(sessionId);
+      }
+    }
+
+    res.json({
+      success: true,
+      message: 'Student access and profile permanently removed. Historical records were retained.',
+    });
+  } catch (error) {
+    console.error('Permanent student removal failed:', error);
+    res.status(500).json({
+      error: 'Could not permanently remove the student.',
+    });
+  }
+});
+
+
+app.delete('/api/admin/teachers/:teacherId', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to delete teachers.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can delete teachers.' });
+    return;
+  }
+
+  const { teacherId } = req.params;
+  if (!teacherId.trim()) {
+    res.status(400).json({ error: 'A teacher ID is required.' });
+    return;
+  }
+  const teacherProfile = authAccounts
+    .flatMap((account) => account.profiles)
+    .find((profile): profile is Extract<AuthProfile, { role: 'TEACHER' }> =>
+      profile.role === 'TEACHER' && profile.profile.id === teacherId,
+    );
+  if (actor.role === 'BRANCH_ADMIN' &&
+    (!teacherProfile || !actor.branchId || !teacherProfile.profile.assignedBranchIds.includes(actor.branchId))) {
+    res.status(404).json({ error: 'Teacher not found in your branch.' });
+    return;
+  }
+
+  const deletedAccountIds = authAccounts
+    .filter((account) => account.role === 'TEACHER' && account.profiles.some((profile) =>
+      profile.role === 'TEACHER' && profile.profile.id === teacherId,
+    ))
+    .map((account) => account.id);
+  const updatedAccounts = authAccounts.filter((account) => !deletedAccountIds.includes(account.id));
+  try {
+    await writeAuthAccounts(updatedAccounts);
+    authAccounts = updatedAccounts;
+    for (const [sessionId, session] of authSessions) {
+      if (deletedAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
+    }
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Teacher deletion failed:', error);
+    res.status(500).json({ error: 'Could not delete the teacher account.' });
+  }
+});
+
+app.patch('/api/admin/students/:studentId/fee-statement/share', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to share fee statements.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can share fee statements.' });
+    return;
+  }
+
+  const { studentId } = req.params;
+  if (!studentId.trim()) {
+    res.status(400).json({ error: 'A student ID is required.' });
+    return;
+  }
+  const studentProfile = authAccounts
+    .flatMap((account) => account.profiles)
+    .find((profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
+      profile.role === 'STUDENT' && profile.profile.id === studentId,
+    );
+  if (actor.role === 'BRANCH_ADMIN' && (!studentProfile || studentProfile.profile.branchId !== actor.branchId)) {
+    res.status(404).json({ error: 'Student not found in your branch.' });
+    return;
+  }
+
+  const sharedAt = new Date().toISOString();
+  const updatedAccounts = authAccounts.map((account) => ({
+    ...account,
+    profiles: account.profiles.map((profile): AuthProfile =>
+      profile.role === 'STUDENT' && profile.profile.id === studentId
+        ? { ...profile, profile: { ...profile.profile, feeStatementSharedAt: sharedAt } }
+        : profile,
+    ),
+  }));
+  try {
+    await writeAuthAccounts(updatedAccounts);
+    authAccounts = updatedAccounts;
+    res.json({ success: true, sharedAt });
+  } catch (error) {
+    console.error('Fee statement sharing failed:', error);
+    res.status(500).json({ error: 'Could not share the fee statement.' });
+  }
+});
+
+app.patch('/api/admin/students/:studentId/fees', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to update student fees.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can update student fees.' });
+    return;
+  }
+
+  const { studentId } = req.params;
+  const { totalFee, feeBreakdown } = req.body as { totalFee?: unknown; feeBreakdown?: unknown };
+  if (!studentId.trim() || typeof totalFee !== 'number' || !isFeeBreakdown(feeBreakdown) ||
+    feeBreakdown.reduce((sum, component) => sum + component.amount, 0) !== totalFee ||
+    totalFee < 0 || totalFee > 200000) {
+    res.status(400).json({ error: 'Student ID and a fee breakdown totaling â‚¹0 to â‚¹2,00,000 are required.' });
+    return;
+  }
+
+  const studentProfile = authAccounts
+    .flatMap((account) => account.profiles)
+    .find((profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
+      profile.role === 'STUDENT' && profile.profile.id === studentId,
+    );
+  if (actor.role === 'BRANCH_ADMIN' && (!studentProfile || studentProfile.profile.branchId !== actor.branchId)) {
+    res.status(404).json({ error: 'Student not found in your branch.' });
+    return;
+  }
+
+  const updatedAccounts = authAccounts.map((account) => ({
+    ...account,
+    profiles: account.profiles.map((profile): AuthProfile => {
+      if (profile.role === 'STUDENT' && profile.profile.id === studentId) {
+        return {
+          ...profile,
+          profile: {
+            ...profile.profile,
+            totalFee,
+            feeBreakdown,
+            pendingFee: Math.max(0, totalFee - profile.profile.paidFee),
+          },
+        };
+      }
+      if (profile.role === 'PARENT') {
+        return {
+          ...profile,
+          profile: {
+            ...profile.profile,
+            linkedStudents: profile.profile.linkedStudents.map((student) => {
+              return student.studentId === studentId
+                ? {
+                    ...student,
+                    pendingFee: Math.max(0, totalFee - (studentProfile?.profile.paidFee || 0)),
+                  }
+                : student;
+            }),
+          },
+        };
+      }
+      return profile;
+    }),
+  }));
+
+  try {
+    await writeAuthAccounts(updatedAccounts);
+    authAccounts = updatedAccounts;
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Student fee update failed:', error);
+    res.status(500).json({ error: 'Could not save the student fee.' });
+  }
+});
+
+app.patch('/api/admin/courses/:courseId/fees', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to update course fees.' });
+    return;
+  }
+  if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'INSTITUTE_ADMIN') {
+    res.status(403).json({ error: 'Only institute administrators can update course fees.' });
+    return;
+  }
+
+  const { courseId } = req.params;
+  const { feeBreakdown, courseName, classLevel } = req.body as {
+    feeBreakdown?: unknown;
+    courseName?: unknown;
+    classLevel?: unknown;
+  };
+  if (!courseId.trim() || !isFeeBreakdown(feeBreakdown) ||
+    typeof courseName !== 'string' || !courseName.trim() ||
+    (classLevel !== undefined && !isClassLevel(classLevel))) {
+    res.status(400).json({ error: 'Course details and a valid fee breakdown are required.' });
+    return;
+  }
+  const totalFee = feeBreakdown.reduce((sum, component) => sum + component.amount, 0);
+  if (totalFee > 200000) {
+    res.status(400).json({ error: 'Course fees cannot exceed â‚¹2,00,000.' });
+    return;
+  }
+
+  const updatedFeesByStudentId = new Map<string, { pendingFee: number }>();
+  for (const profile of authAccounts.flatMap((account) => account.profiles)) {
+    if (profile.role === 'STUDENT' && profile.profile.courseId === courseId) {
+      updatedFeesByStudentId.set(profile.profile.id, {
+        pendingFee: Math.max(0, totalFee - profile.profile.paidFee),
+      });
+    }
+  }
+  const updatedAccounts = authAccounts.map((account) => ({
+    ...account,
+    profiles: account.profiles.map((profile): AuthProfile => {
+      if (profile.role === 'STUDENT' && updatedFeesByStudentId.has(profile.profile.id)) {
+        const fees = updatedFeesByStudentId.get(profile.profile.id)!;
+        return {
+          ...profile,
+          profile: {
+            ...profile.profile,
+            courseName: courseName.trim(),
+            classLevel: isClassLevel(classLevel) ? classLevel : profile.profile.classLevel,
+            totalFee,
+            feeBreakdown,
+            pendingFee: fees.pendingFee,
+          },
+        };
+      }
+      if (profile.role === 'PARENT') {
+        return {
+          ...profile,
+          profile: {
+            ...profile.profile,
+            linkedStudents: profile.profile.linkedStudents.map((student) => {
+              const fees = updatedFeesByStudentId.get(student.studentId);
+              return fees ? { ...student, pendingFee: fees.pendingFee } : student;
+            }),
+          },
+        };
+      }
+      return profile;
+    }),
+  }));
+
+  try {
+    await writeAuthAccounts(updatedAccounts);
+    authAccounts = updatedAccounts;
+    res.json({ success: true, updatedStudents: updatedFeesByStudentId.size });
+  } catch (error) {
+    console.error('Course fee update failed:', error);
+    res.status(500).json({ error: 'Could not save course fee settings.' });
+  }
+});
+
+app.get('/api/materials/shared', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  try {
+    const stored = await readSharedMaterials();
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+
+    const visibleMaterials = stored.materials.filter(
+      (material) =>
+        Array.isArray(material.batchIds) &&
+        material.batchIds.some((batchId) => allowedBatchIds.has(batchId)),
+    );
+
+    res.json({
+      ...stored,
+      materials: visibleMaterials,
+    });
+  } catch (error) {
+    console.error('Failed to read shared study materials:', error);
+    res.status(500).json({ error: 'Failed to load shared study materials.' });
+  }
+});
+app.get('/api/materials/download/:filename', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  const filename = req.params.filename;
+
+  const validFilename =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]+$/i;
+
+  if (!validFilename.test(filename) ||
+      !ALLOWED_MATERIAL_EXTENSIONS.has(path.extname(filename).toLowerCase())) {
+    res.status(400).json({ error: 'The material filename is invalid.' });
+    return;
+  }
+
+  try {
+    const expectedFileUrl = `/uploads/materials/${filename}`;
+
+    const [sharedStore, allowedBatchIds] = await Promise.all([
+      readSharedMaterials(),
+      getAuthorizedBatchIds(actor),
+    ]);
+
+    const sharedAccess = sharedStore.materials.some((material) =>
+      material.fileUrl === expectedFileUrl &&
+      Array.isArray(material.batchIds) &&
+      material.batchIds.some((batchId) => allowedBatchIds.has(batchId)),
+    );
+
+    if (!sharedAccess) {
+      res.status(404).json({
+        error: 'The material was not found or you do not have access to it.',
+      });
+      return;
+    }
+
+    const filePath = path.resolve(MATERIAL_UPLOAD_DIR, filename);
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    res.sendFile(filePath, {
+      dotfiles: 'deny',
+    }, (error) => {
+      if (!error) return;
+      if (res.headersSent) return;
+
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        res.status(404).json({ error: 'The material file does not exist.' });
+        return;
+      }
+
+      console.error('Authenticated material download failed:', error);
+      res.status(500).json({ error: 'Failed to download the material.' });
+    });
+  } catch (error) {
+    console.error('Material download authorization failed:', error);
+    res.status(500).json({ error: 'Failed to authorize material download.' });
+  }
+});
+app.post('/api/materials/shared', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role) && actor.role !== 'TEACHER') {
+    res.status(403).json({ error: 'You cannot publish shared study materials.' });
+    return;
+  }
+
+  const materials: unknown[] = Array.isArray(req.body) ? req.body : [req.body];
+  if (!materials.every(isStudyMaterialRecord)) {
+    res.status(400).json({ error: 'Study material details are invalid.' });
+    return;
+  }
+
+  try {
+    const incoming = materials as StudyMaterial[];
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+
+    for (const material of incoming) {
+      if (material.batchIds.some((batchId) => !allowedBatchIds.has(batchId))) {
+        res.status(403).json({ error: 'A material contains a batch outside your access.' });
+        return;
+      }
+
+      if (actor.role === 'TEACHER') {
+        const teacherProfile = actor.profiles.find((profile) => profile.role === 'TEACHER');
+
+        if (!teacherProfile || teacherProfile.role !== 'TEACHER' ||
+            teacherProfile.profile.userId !== actor.id) {
+          res.status(403).json({ error: 'A valid teacher profile is required.' });
+          return;
+        }
+
+        if (material.batchIds.length === 0) {
+          res.status(400).json({ error: 'Select at least one authorized batch for this material.' });
+          return;
+        }
+
+        const subjectKey = material.subjectName.trim().toLowerCase();
+        const assignedBatchSubjects = teacherProfile.profile.assignedBatches || [];
+
+        const invalidBatch = material.batchIds.some((batchId) =>
+          !assignedBatchSubjects.some((assignment) =>
+            assignment.batchId === batchId &&
+            typeof assignment.subjectName === 'string' &&
+            assignment.subjectName.trim().toLowerCase() === subjectKey,
+          ),
+        );
+
+        if (invalidBatch) {
+          res.status(403).json({
+            error: 'You can only publish a subject to batches assigned to you.',
+          });
+          return;
+        }
+      }
+    }
+
+    let ownershipDenied = false;
+
+    const updated = await updateSharedMaterials((current) => {
+      const existingById = new Map(current.map((material) => [material.id, material]));
+
+      for (const material of incoming) {
+        const existing = existingById.get(material.id);
+
+        if (existing && existing.batchIds.some((batchId) => !allowedBatchIds.has(batchId))) {
+          ownershipDenied = true;
+          return current;
+        }
+
+        if (actor.role === 'TEACHER' &&
+            existing &&
+            existing.uploaderUserId !== actor.id) {
+          ownershipDenied = true;
+          return current;
+        }
+      }
+
+      const securedIncoming = incoming.map((material) => {
+        const existing = existingById.get(material.id);
+
+        return {
+          ...material,
+          uploaderUserId: existing?.uploaderUserId ?? actor.id,
+        };
+      });
+
+      const incomingIds = new Set(securedIncoming.map((material) => material.id));
+
+      return [...securedIncoming, ...current.filter((material) => !incomingIds.has(material.id))]
+        .sort((left, right) => Date.parse(right.uploadedAt) - Date.parse(left.uploadedAt));
+    });
+
+    if (ownershipDenied) {
+      res.status(403).json({
+        error: 'You cannot modify a material owned by another user or outside your batch access.',
+      });
+      return;
+    }
+    const updatedById = new Map(updated.map((material) => [material.id, material]));
+    res.status(201).json(incoming.map((material) => updatedById.get(material.id)));
+  } catch (error) {
+    console.error('Failed to save shared study materials:', error);
+    res.status(500).json({ error: 'Failed to save shared study materials.' });
+  }
+});
+
+app.delete('/api/materials/shared/:id', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role) && actor.role !== 'TEACHER') {
+    res.status(403).json({ error: 'You cannot delete shared study materials.' });
+    return;
+  }
+
+  try {
+    const current = await readSharedMaterials();
+    const material = current.materials.find((item) => item.id === req.params.id);
+    if (!material) {
+      res.status(404).json({ error: 'Study material not found.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    if (material.batchIds.some((batchId) => !allowedBatchIds.has(batchId))) {
+      res.status(403).json({ error: 'This material includes a batch outside your access.' });
+      return;
+    }
+
+    if (actor.role === 'TEACHER') {
+      const teacherProfile = actor.profiles.find((profile) => profile.role === 'TEACHER');
+
+      if (!teacherProfile || teacherProfile.role !== 'TEACHER' ||
+          teacherProfile.profile.userId !== actor.id) {
+        res.status(403).json({ error: 'A valid teacher profile is required.' });
+        return;
+      }
+
+      if (material.uploaderUserId !== actor.id) {
+        res.status(403).json({
+          error: 'You can only delete shared materials uploaded by your account.',
+        });
+        return;
+      }
+      if (!Array.isArray(material.batchIds) || material.batchIds.length === 0) {
+        res.status(403).json({ error: 'This shared material has no batch ownership information.' });
+        return;
+      }
+
+      const subjectKey = material.subjectName.trim().toLowerCase();
+      const assignedBatchSubjects = teacherProfile.profile.assignedBatches || [];
+
+      const ownsEveryBatch = material.batchIds.every((batchId) =>
+        assignedBatchSubjects.some((assignment) =>
+          assignment.batchId === batchId &&
+          typeof assignment.subjectName === 'string' &&
+          assignment.subjectName.trim().toLowerCase() === subjectKey,
+        ),
+      );
+
+      if (!ownsEveryBatch) {
+        res.status(403).json({
+          error: 'You can only delete materials for batches and subjects assigned to you.',
+        });
+        return;
+      }
+    }
+
+    const updated = await updateSharedMaterials((materials) =>
+      materials.filter((item) => item.id !== req.params.id),
+    );
+    res.json({ success: true, remainingCount: updated.length });
+  } catch (error) {
+    console.error('Failed to delete shared study material:', error);
+    res.status(500).json({ error: 'Failed to delete shared study material.' });
+  }
+});
+
+app.get('/api/qa/teachers', (req: Request, res: Response) => {
+  const account = getSessionAccount(req);
+  if (!account) {
+    res.status(401).json({ error: 'Sign in is required to view teacher choices.' });
+    return;
+  }
+  if (account.role !== 'STUDENT') {
+    res.status(403).json({ error: 'Only students can view teacher choices.' });
+    return;
+  }
+
+  const teachers: QuestionTeacherOption[] = authAccounts
+    .filter((candidate) => candidate.role === 'TEACHER')
+    .map((candidate) => ({
+      userId: candidate.id,
+      name: candidate.name,
+      subjects: getTeacherSubjects(candidate),
+    }))
+    .filter((teacher) => teacher.subjects.length > 0)
+    .sort((left, right) => left.name.localeCompare(right.name));
+  res.json(teachers);
+});
+
+app.get('/api/qa/questions', async (req: Request, res: Response) => {
+  const account = getSessionAccount(req);
+  if (!account) {
+    res.status(401).json({ error: 'Sign in is required to view questions.' });
+    return;
+  }
+  if (account.role !== 'STUDENT' && account.role !== 'TEACHER') {
+    res.status(403).json({ error: 'Only students and teachers can view questions.' });
+    return;
+  }
+
+  try {
+    const questions = await readStudentTeacherQuestions();
+    const visibleQuestions = questions
+      .filter((question) => account.role === 'STUDENT'
+        ? question.studentUserId === account.id
+        : question.teacherUserId === account.id)
+      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
+    res.json(visibleQuestions);
+  } catch (error) {
+    console.error('Failed to read student-teacher questions:', error);
+    res.status(500).json({ error: 'Could not load student-teacher questions.' });
+  }
+});
+
+app.post('/api/qa/questions', async (req: Request, res: Response) => {
+  const account = getSessionAccount(req);
+  if (!account) {
+    res.status(401).json({ error: 'Sign in is required to send a question.' });
+    return;
+  }
+  if (account.role !== 'STUDENT') {
+    res.status(403).json({ error: 'Only students can send questions.' });
+    return;
+  }
+
+  const studentProfile = account.profiles.find((profile) => profile.role === 'STUDENT');
+  const teacherUserId = typeof req.body?.teacherUserId === 'string' ? req.body.teacherUserId.trim() : '';
+  const subjectName = typeof req.body?.subjectName === 'string' ? req.body.subjectName.trim() : '';
+  const questionText = typeof req.body?.questionText === 'string' ? req.body.questionText.trim() : '';
+  const teacherAccount = authAccounts.find((candidate) =>
+    candidate.id === teacherUserId && candidate.role === 'TEACHER',
+  );
+  if (!studentProfile || studentProfile.role !== 'STUDENT') {
+    res.status(403).json({ error: 'The signed-in student profile is unavailable.' });
+    return;
+  }
+  if (!teacherAccount || !getTeacherSubjects(teacherAccount).includes(subjectName)) {
+    res.status(400).json({ error: 'Choose a valid teacher and one of their subjects.' });
+    return;
+  }
+  if (questionText.length < 3 || questionText.length > 5000) {
+    res.status(400).json({ error: 'Enter a question between 3 and 5,000 characters.' });
+    return;
+  }
+
+  const question: StudentTeacherQuestion = {
+    id: `question-${randomUUID()}`,
+    studentUserId: account.id,
+    studentName: typeof studentProfile.profile.fullName === 'string'
+      ? studentProfile.profile.fullName
+      : account.name,
+    teacherUserId: teacherAccount.id,
+    teacherName: teacherAccount.name,
+    subjectName,
+    questionText,
+    createdAt: new Date().toISOString(),
+  };
+  try {
+    await updateStudentTeacherQuestions((questions) => [question, ...questions]);
+    res.status(201).json(question);
+  } catch (error) {
+    console.error('Failed to save student question:', error);
+    res.status(500).json({ error: 'Could not save your question.' });
+  }
+});
+
+app.patch('/api/qa/questions/:questionId/answer', async (req: Request, res: Response) => {
+  const account = getSessionAccount(req);
+  if (!account) {
+    res.status(401).json({ error: 'Sign in is required to answer questions.' });
+    return;
+  }
+  if (account.role !== 'TEACHER') {
+    res.status(403).json({ error: 'Only teachers can answer questions.' });
+    return;
+  }
+
+  const answerText = typeof req.body?.answerText === 'string' ? req.body.answerText.trim() : '';
+  if (answerText.length < 2 || answerText.length > 5000) {
+    res.status(400).json({ error: 'Enter an answer between 2 and 5,000 characters.' });
+    return;
+  }
+
+  try {
+    let updatedQuestion: StudentTeacherQuestion | undefined;
+    await updateStudentTeacherQuestions((questions) => questions.map((question) => {
+      if (question.id !== req.params.questionId || question.teacherUserId !== account.id) return question;
+      updatedQuestion = { ...question, answerText, answeredAt: new Date().toISOString() };
+      return updatedQuestion;
+    }));
+    if (!updatedQuestion) {
+      res.status(404).json({ error: 'Question not found for this teacher.' });
+      return;
+    }
+    res.json(updatedQuestion);
+  } catch (error) {
+    console.error('Failed to save teacher answer:', error);
+    res.status(500).json({ error: 'Could not save the answer.' });
+  }
+});
+
+// 1. Health & Status
+app.get('/api/health', async (_req: Request, res: Response) => {
+  try {
+    const instCount = await db.select({ count: sql`count(*)` }).from(schema.institutes);
+    res.json({
+      status: 'UP',
+      service: 'Learning Space Central Education API',
+      database: 'PostgreSQL Cloud SQL Connected',
+      instituteCount: Number(instCount[0]?.count || 0),
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('HEALTH DATABASE ERROR:', err);
+    res.status(500).json({ status: 'DOWN', error: err.message });
+  }
+});
+
+// 2. User Directory
+app.get('/api/users', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.users).orderBy(schema.users.createdAt);
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch user directory' });
+  }
+});
+
+app.get('/api/super-admin/dashboard', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+
+  const requestedMonths = Number(req.query.months);
+  const months = [3, 6, 12].includes(requestedMonths) ? requestedMonths : 6;
+  const now = new Date();
+  const firstMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months + 1, 1),
+  );
+  const monthExpression = sql<string>`to_char(${schema.users.createdAt}, 'YYYY-MM')`;
+
+  try {
+    const [
+      students,
+      teachers,
+      parents,
+      totalUsers,
+      activeUsers,
+      roleRows,
+      growthRows,
+      recentActivities,
+    ] = await Promise.all([
+      db
+        .select({ count: sql<number>`count(*)` })
+        .from(schema.students)
+        .where(isNull(schema.students.deletedAt)),
+      db.select({ count: sql<number>`count(*)` }).from(schema.teachers),
+      db.select({ count: sql<number>`count(*)` }).from(schema.parents),
+      db.select({ count: sql<number>`count(*)` }).from(schema.users),
+      db
+        .select({ count: sql<number>`count(*)` })
+        .from(schema.users)
+        .where(eq(schema.users.isActive, true)),
+      db
+        .select({ role: schema.users.role, count: sql<number>`count(*)` })
+        .from(schema.users)
+        .groupBy(schema.users.role),
+      db
+        .select({ month: monthExpression, count: sql<number>`count(*)` })
+        .from(schema.users)
+        .where(gte(schema.users.createdAt, firstMonth))
+        .groupBy(monthExpression)
+        .orderBy(monthExpression),
+      db
+        .select()
+        .from(schema.activityLogs)
+        .orderBy(desc(schema.activityLogs.timestamp))
+        .limit(5),
+    ]);
+
+    const monthlyCounts = new Map(
+      growthRows.map((row) => [row.month, Number(row.count)]),
+    );
+    const userGrowth = Array.from({ length: months }, (_, index) => {
+      const monthDate = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - months + index + 1, 1),
+      );
+      const month = `${monthDate.getUTCFullYear()}-${String(
+        monthDate.getUTCMonth() + 1,
+      ).padStart(2, '0')}`;
+      return {
+        month,
+        label: monthDate.toLocaleString('en', {
+          month: 'short',
+          timeZone: 'UTC',
+        }),
+        count: monthlyCounts.get(month) ?? 0,
+      };
+    });
+
+    res.json({
+      statistics: {
+        students: Number(students[0]?.count ?? 0),
+        teachers: Number(teachers[0]?.count ?? 0),
+        parents: Number(parents[0]?.count ?? 0),
+        totalUsers: Number(totalUsers[0]?.count ?? 0),
+        activeUsers: Number(activeUsers[0]?.count ?? 0),
+        uptimeSeconds: Math.floor(process.uptime()),
+        usersByRole: Object.fromEntries(
+          roleRows.map((row) => [row.role, Number(row.count)]),
+        ),
+      },
+      userGrowth,
+      recentActivities,
+      generatedAt: now.toISOString(),
+    });
+  } catch (error) {
+    console.error('Super Admin dashboard query failed:', error);
+    res.status(500).json({ error: 'Could not load Super Admin dashboard data.' });
+  }
+});
+
+app.get('/api/super-admin/users', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  try {
+    const records = await db
+      .select()
+      .from(schema.users)
+      .orderBy(desc(schema.users.createdAt));
+    res.json(records);
+  } catch (error) {
+    console.error('Super Admin user directory query failed:', error);
+    res.status(500).json({ error: 'Could not load the user directory.' });
+  }
+});
+
+app.patch(
+  '/api/super-admin/users/:userId',
+  async (req: Request, res: Response) => {
+    const actor = requireSuperAdmin(req, res);
+    if (!actor) return;
+
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'User details must be an object.' });
+      return;
+    }
+
+    const allowedKeys = new Set(['name', 'email', 'phone']);
+    const keys = Object.keys(body);
+    if (keys.some((key) => !allowedKeys.has(key)) || keys.length === 0) {
+      res.status(400).json({ error: 'Only name, email, and phone can be updated.' });
+      return;
+    }
+
+    const updates: Partial<typeof schema.users.$inferInsert> = {};
+    if (Object.prototype.hasOwnProperty.call(body, 'name')) {
+      if (
+        typeof body.name !== 'string' ||
+        !body.name.trim() ||
+        body.name.trim().length > 120
+      ) {
+        res.status(400).json({ error: 'Enter a name between 1 and 120 characters.' });
+        return;
+      }
+      updates.name = body.name.trim();
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'email')) {
+      if (
+        typeof body.email !== 'string' ||
+        body.email.trim().length > 254 ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())
+      ) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+      updates.email = body.email.trim().toLowerCase();
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'phone')) {
+      if (typeof body.phone !== 'string' || body.phone.trim().length > 40) {
+        res.status(400).json({ error: 'Phone number must be 40 characters or fewer.' });
+        return;
+      }
+      updates.phone = body.phone.trim() || null;
+    }
+
+    try {
+      const updated = await db.transaction(async (transaction) => {
+        const [record] = await transaction
+          .update(schema.users)
+          .set(updates)
+          .where(eq(schema.users.id, req.params.userId))
+          .returning();
+        if (!record) return undefined;
+
+        await transaction.insert(schema.activityLogs).values({
+          id: `log-${randomUUID()}`,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'USER_PROFILE_UPDATED',
+          details: `Updated directory details for user ${record.id}.`,
+          ipAddress: req.ip || null,
+          timestamp: new Date().toISOString(),
+        });
+        return record;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'User was not found.' });
+        return;
+      }
+      res.json(updated);
+    } catch (error) {
+      console.error('Super Admin user update failed:', error);
+      res.status(500).json({ error: 'Could not update the user directory record.' });
+    }
+  },
+);
+
+app.get('/api/super-admin/notifications', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  try {
+    const records = await db
+      .select()
+      .from(schema.announcements)
+      .orderBy(desc(schema.announcements.publishedAt));
+    res.json(records);
+  } catch (error) {
+    console.error('Super Admin notification query failed:', error);
+    res.status(500).json({ error: 'Could not load system announcements.' });
+  }
+});
+
+app.get('/api/super-admin/audit-logs', async (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  try {
+    const records = await db
+      .select()
+      .from(schema.activityLogs)
+      .orderBy(desc(schema.activityLogs.timestamp))
+      .limit(100);
+    res.json(records);
+  } catch (error) {
+    console.error('Super Admin audit query failed:', error);
+    res.status(500).json({ error: 'Could not load audit records.' });
+  }
+});
+
+// 3. Institute & Physical Branches
+app.get('/api/institutes/hq', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.institutes).limit(1);
+    res.json(records[0] || null);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch institute data' });
+  }
+});
+
+app.get('/api/branches', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.branches).orderBy(schema.branches.createdAt);
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch branches' });
+  }
+});
+
+app.post(
+  '/api/materials/upload',
+  async (req: Request, res: Response) => {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      req.resume();
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+    const teacherProfile = actor.profiles.find((profile) => profile.role === 'TEACHER');
+
+    if (actor.role !== 'TEACHER' ||
+        teacherProfile?.role !== 'TEACHER' ||
+        teacherProfile.profile.userId !== actor.id) {
+      req.resume();
+      res.status(403).json({ error: 'Only authenticated teacher accounts can upload study materials.' });
+      return;
+    }
+
+    if (!req.is('application/octet-stream')) {
+      req.resume();
+      res.status(415).json({ error: 'Upload the file as application/octet-stream.' });
+      return;
+    }
+
+    const declaredSize = Number(req.header('content-length'));
+    if (Number.isFinite(declaredSize) && declaredSize > MAX_MATERIAL_FILE_SIZE) {
+      req.resume();
+      res.status(413).json({ error: 'Files must be 2 GB or smaller.' });
+      return;
+    }
+
+    const encodedName = req.header('x-file-name');
+    if (!encodedName) {
+      req.resume();
+      res.status(400).json({ error: 'A file name is required for upload.' });
+      return;
+    }
+
+    let originalName: string;
+    try {
+      originalName = decodeURIComponent(encodedName);
+    } catch {
+      req.resume();
+      res.status(400).json({ error: 'The uploaded file name is invalid.' });
+      return;
+    }
+
+    const extension = path.extname(path.basename(originalName)).toLowerCase();
+    if (!ALLOWED_MATERIAL_EXTENSIONS.has(extension)) {
+      req.resume();
+      res.status(415).json({ error: 'This file type is not supported.' });
+      return;
+    }
+
+    const storedName = `${randomUUID()}${extension}`;
+    const temporaryPath = path.join(MATERIAL_UPLOAD_DIR, `.upload-${randomUUID()}.tmp`);
+    const storedPath = path.join(MATERIAL_UPLOAD_DIR, storedName);
+    let uploadedBytes = 0;
+    let exceedsLimit = false;
+
+    try {
+      await mkdir(MATERIAL_UPLOAD_DIR, { recursive: true });
+      const sizeGuard = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          if (exceedsLimit) {
+            callback();
+            return;
+          }
+          uploadedBytes += chunk.length;
+          if (uploadedBytes > MAX_MATERIAL_FILE_SIZE) {
+            exceedsLimit = true;
+            callback();
+            return;
+          }
+          callback(null, chunk);
+        },
+      });
+      await pipeline(req, sizeGuard, createWriteStream(temporaryPath, { flags: 'wx' }));
+
+      if (exceedsLimit) {
+        await rm(temporaryPath, { force: true });
+        res.status(413).json({ error: 'Files must be 2 GB or smaller.' });
+        return;
+      }
+
+      await rename(temporaryPath, storedPath);
+      res.status(201).json({
+        fileUrl: `/uploads/materials/${storedName}`,
+        fileSizeBytes: uploadedBytes,
+      });
+    } catch (error) {
+      try {
+        await rm(temporaryPath, { force: true });
+      } catch (cleanupError) {
+        console.error('Failed to clean up incomplete material upload:', cleanupError);
+      }
+      console.error('Material upload failed:', error);
+      if (!res.headersSent && !res.destroyed) {
+        res.status(500).json({ error: 'Could not save the uploaded material.' });
+      }
+    }
+  },
+);
+
+app.post('/api/branches', async (req: Request, res: Response) => {
+  try {
+    const { name, code, city, address, phone, email, branchAdminName } = req.body;
+    if (!name || !code || !city) {
+      return res.status(400).json({ error: 'Branch name, unique code, and city are required' });
+    }
+
+    const created = await db.insert(schema.branches).values({
+      id: `branch-${Date.now()}`,
+      instituteId: 'inst-001',
+      name,
+      code: code.toUpperCase(),
+      city,
+      address: address || `${city} Campus Center`,
+      phone: phone || '+91 11 4920 8000',
+      email: email || `branch.${code.toLowerCase()}@learning-space.edu`,
+      branchAdminName: branchAdminName || 'Branch Administrator',
+      activeRevenue: 0,
+      isActive: true,
+    }).returning();
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    console.error('Create branch error:', err);
+    res.status(500).json({ error: 'Failed to register branch' });
+  }
+});
+
+app.delete('/api/branches/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await db.delete(schema.branches).where(eq(schema.branches.id, id));
+    res.json({ success: true, deletedId: id });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to remove branch' });
+  }
+});
+
+// 4. Courses & Curriculum
+app.get('/api/courses', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.courses).orderBy(schema.courses.createdAt);
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch courses' });
+  }
+});
+
+app.post('/api/courses', async (req: Request, res: Response) => {
+  try {
+    const { name, code, targetExam, durationMonths, totalFee, description } = req.body;
+    const created = await db.insert(schema.courses).values({
+      id: `course-${Date.now()}`,
+      name,
+      code: (code || name.substring(0, 8)).toUpperCase(),
+      targetExam: targetExam || 'Competitive Exam',
+      durationMonths: Number(durationMonths) || 12,
+      totalFee: Number(totalFee) || 120000,
+      description: description || 'Comprehensive academic program',
+      isActive: true,
+    }).returning();
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to create course' });
+  }
+});
+
+// 4b. Subjects & Syllabus Modules
+app.get('/api/subjects', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.subjects).orderBy(schema.subjects.name);
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch subjects' });
+  }
+});
+
+app.post('/api/subjects', async (req: Request, res: Response) => {
+  try {
+    const { name, code, courseId, colorCode, iconName } = req.body;
+    const created = await db.insert(schema.subjects).values({
+      id: `subj-${Date.now()}`,
+      name,
+      code: (code || name.substring(0, 4)).toUpperCase(),
+      courseId: courseId || 'course-01',
+      colorCode: colorCode || '#2563EB',
+      iconName: iconName || 'BookOpen',
+    }).returning();
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to create subject' });
+  }
+});
+
+app.get('/api/chapters', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.chapters).orderBy(schema.chapters.chapterNumber);
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch chapters' });
+  }
+});
+
+app.get('/api/timetable', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.timetableSlots);
+    res.json(records.map((record) => ({
+      ...record,
+      ...(record.room.toLowerCase().startsWith('https://meet.google.com/')
+        ? { isLiveClass: true, liveClassUrl: record.room }
+        : {}),
+    })));
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch timetable' });
+  }
+});
+
+app.post('/api/timetable', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to schedule a live class.' });
+    return;
+  }
+  if (!['TEACHER', 'SUPER_ADMIN', 'INSTITUTE_ADMIN', 'BRANCH_ADMIN'].includes(actor.role)) {
+    res.status(403).json({ error: 'Only teachers and administrators can schedule live classes.' });
+    return;
+  }
+
+  const { batchId, dayOfWeek, startTime, endTime, subjectName, liveClassUrl } = req.body;
+  const teacherName = typeof req.body.teacherName === 'string' ? req.body.teacherName.trim() : '';
+  const parsedClassDate = typeof dayOfWeek === 'string'
+    ? new Date(`${dayOfWeek}T00:00:00.000Z`)
+    : new Date(Number.NaN);
+  let meetUrl: URL;
+  try {
+    meetUrl = new URL(typeof liveClassUrl === 'string' ? liveClassUrl : '');
+  } catch {
+    res.status(400).json({ error: 'Enter a valid Google Meet link.' });
+    return;
+  }
+  if (
+    typeof batchId !== 'string' ||
+    !batchId.trim() ||
+    typeof dayOfWeek !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(dayOfWeek) ||
+    Number.isNaN(parsedClassDate.getTime()) ||
+    parsedClassDate.toISOString().slice(0, 10) !== dayOfWeek ||
+    typeof startTime !== 'string' ||
+    !startTime.trim() ||
+    typeof endTime !== 'string' ||
+    !endTime.trim() ||
+    typeof subjectName !== 'string' ||
+    !subjectName.trim() ||
+    !teacherName ||
+    meetUrl.protocol !== 'https:' ||
+    meetUrl.hostname.toLowerCase() !== 'meet.google.com'
+  ) {
+    res.status(400).json({ error: 'Complete the class details and provide an HTTPS Google Meet link.' });
+    return;
+  }
+
+  try {
+    const batch = (await db.select().from(schema.batches).where(eq(schema.batches.id, batchId)).limit(1))[0];
+    if (!batch) {
+      res.status(404).json({ error: 'The selected batch was not found.' });
+      return;
+    }
+
+    const created = await db.insert(schema.timetableSlots).values({
+      id: `live-${randomUUID()}`,
+      batchId,
+      dayOfWeek,
+      startTime: startTime.trim(),
+      endTime: endTime.trim(),
+      subjectName: subjectName.trim(),
+      teacherName,
+      room: meetUrl.toString(),
+    }).returning();
+    res.status(201).json({
+      ...created[0],
+      batchName: batch.name,
+      isLiveClass: true,
+      liveClassUrl: meetUrl.toString(),
+    });
+  } catch (error) {
+    console.error('Create live class failed:', error);
+    res.status(500).json({ error: 'Could not schedule the live class.' });
+  }
+});
+
+// 5. Cohorts / Batches
+app.get('/api/batches', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  try {
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const records = await db.select()
+      .from(schema.batches)
+      .orderBy(schema.batches.createdAt);
+
+    res.json(records.filter((batch) => allowedBatchIds.has(batch.id)));
+  } catch (err: any) {
+    console.error('Fetch batches error:', err);
+    res.status(500).json({ error: 'Failed to fetch cohorts' });
+  }
+});
+
+app.post('/api/batches', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can create batches.' });
+    return;
+  }
+
+  if (actor.role === 'BRANCH_ADMIN' && !actor.branchId) {
+    res.status(403).json({
+      error: 'Your administrator account has no assigned branch.',
+    });
+    return;
+  }
+
+  try {
+    const {
+      name,
+      code,
+      branchId,
+      branchName,
+      courseId,
+      courseName,
+      roomNumber,
+      timing,
+      maxCapacity,
+    } = req.body ?? {};
+
+    if (typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ error: 'A batch name is required.' });
+      return;
+    }
+
+    const resolvedBranchId = actor.role === 'BRANCH_ADMIN'
+      ? actor.branchId!
+      : (typeof branchId === 'string' && branchId.trim()
+          ? branchId.trim()
+          : 'branch-01');
+
+    const resolvedBranchName = actor.role === 'BRANCH_ADMIN'
+      ? (actor.branchName || 'Assigned Branch')
+      : (typeof branchName === 'string' && branchName.trim()
+          ? branchName.trim()
+          : 'Main Campus');
+
+    const parsedCapacity = maxCapacity === undefined || maxCapacity === null || maxCapacity === ''
+      ? 60
+      : Number(maxCapacity);
+
+    if (!Number.isInteger(parsedCapacity) || parsedCapacity <= 0) {
+      res.status(400).json({ error: 'Maximum capacity must be a positive whole number.' });
+      return;
+    }
+
+    const created = await db.insert(schema.batches).values({
+      id: `batch-${randomUUID()}`,
+      name: name.trim(),
+      code: (typeof code === 'string' && code.trim()
+        ? code.trim()
+        : `BT-${Date.now().toString().slice(-4)}`).toUpperCase(),
+      branchId: resolvedBranchId,
+      branchName: resolvedBranchName,
+      courseId: typeof courseId === 'string' && courseId.trim()
+        ? courseId.trim()
+        : 'course-01',
+      courseName: typeof courseName === 'string' && courseName.trim()
+        ? courseName.trim()
+        : 'NEET Masterclass',
+      roomNumber: typeof roomNumber === 'string' && roomNumber.trim()
+        ? roomNumber.trim()
+        : 'Hall 101',
+      timing: typeof timing === 'string' && timing.trim()
+        ? timing.trim()
+        : '09:00 AM - 02:00 PM',
+      maxCapacity: parsedCapacity,
+      status: 'ONGOING',
+    }).returning();
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    console.error('Create batch error:', err);
+    res.status(500).json({ error: 'Failed to schedule batch' });
+  }
+});
+// 6. Student Roster & Admissions
+app.get('/api/students', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to view students.' });
+    return;
+  }
+
+  try {
+    const records = await db
+      .select()
+      .from(schema.students)
+      .where(isNull(schema.students.deletedAt))
+      .orderBy(desc(schema.students.admissionDate));
+
+    const activeRecords = records.filter(
+      (student) => student.status !== 'DELETED',
+    );
+
+    let visibleRecords = activeRecords;
+
+    switch (actor.role) {
+      case 'SUPER_ADMIN':
+      case 'INSTITUTE_ADMIN':
+        break;
+
+      case 'BRANCH_ADMIN':
+        if (!actor.branchId) {
+          res.status(403).json({
+            error: 'Your administrator account has no assigned branch.',
+          });
+          return;
+        }
+        visibleRecords = activeRecords.filter(
+          (student) => student.branchId === actor.branchId,
+        );
+        break;
+
+      case 'STUDENT': {
+        const studentProfile = actor.profiles.find(
+          (profile) => profile.role === 'STUDENT',
+        );
+
+        if (!studentProfile ||
+            studentProfile.profile.userId !== actor.id) {
+          res.status(403).json({
+            error: 'A valid student profile is required.',
+          });
+          return;
+        }
+
+        visibleRecords = activeRecords.filter(
+          (student) =>
+            student.id === studentProfile.profile.id &&
+            student.userId === actor.id,
+        );
+        break;
+      }
+
+      case 'PARENT': {
+        const parentProfile = actor.profiles.find(
+          (profile) => profile.role === 'PARENT',
+        );
+
+        if (!parentProfile ||
+            parentProfile.profile.userId !== actor.id) {
+          res.status(403).json({
+            error: 'A valid parent profile is required.',
+          });
+          return;
+        }
+
+        const linkedStudentIds = new Set(
+          parentProfile.profile.linkedStudents.map(
+            (linked) => linked.studentId,
+          ),
+        );
+
+        visibleRecords = activeRecords.filter(
+          (student) => linkedStudentIds.has(student.id),
+        );
+        break;
+      }
+
+      case 'TEACHER': {
+        const teacherProfile = actor.profiles.find(
+          (profile) => profile.role === 'TEACHER',
+        );
+
+        if (!teacherProfile ||
+            teacherProfile.profile.userId !== actor.id) {
+          res.status(403).json({
+            error: 'A valid teacher profile is required.',
+          });
+          return;
+        }
+
+        const assignedBatchIds = new Set(
+          teacherProfile.profile.assignedBatches.map(
+            (batch) => batch.batchId,
+          ),
+        );
+
+        visibleRecords = activeRecords.filter(
+          (student) => assignedBatchIds.has(student.batchId),
+        );
+        break;
+      }
+
+      default:
+        res.status(403).json({
+          error: 'Your account role cannot access the student roster.',
+        });
+        return;
+    }
+
+    res.json(visibleRecords);
+  } catch (err: any) {
+    console.error('Student roster fetch failed:', err);
+    res.status(500).json({ error: 'Failed to fetch student roster' });
+  }
+});
+
+app.get('/api/students/me', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  if (actor.role !== 'STUDENT') {
+    res.status(403).json({
+      error: 'Only student accounts can access this profile endpoint.',
+    });
+    return;
+  }
+
+  try {
+    const studentProfile = actor.profiles.find(
+      (profile) => profile.role === 'STUDENT',
+    );
+
+    if (!studentProfile ||
+        studentProfile.profile.userId !== actor.id) {
+      res.status(403).json({
+        error: 'A valid student profile is required.',
+      });
+      return;
+    }
+
+    const records = await db
+      .select()
+      .from(schema.students)
+      .where(isNull(schema.students.deletedAt));
+
+    const student = records.find(
+      (record) =>
+        record.id === studentProfile.profile.id &&
+        record.userId === actor.id &&
+        record.status !== 'DELETED',
+    );
+
+    if (!student) {
+      res.status(404).json({ error: 'Active student profile not found.' });
+      return;
+    }
+
+    res.json(student);
+  } catch (err: any) {
+    console.error('Student profile fetch failed:', err);
+    res.status(500).json({ error: 'Failed to fetch student profile' });
+  }
+});
+
+app.post('/api/students', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to admit students.' });
+    return;
+  }
+
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({
+      error: 'Only authorized administrators can admit students.',
+    });
+    return;
+  }
+
+  if (actor.role === 'BRANCH_ADMIN' && !actor.branchId) {
+    res.status(403).json({
+      error: 'Your administrator account has no assigned branch.',
+    });
+    return;
+  }
+
+  try {
+    const {
+      fullName, email, phone, branchId, branchName, courseId, courseName,
+      batchId, batchName, rollNumber, parentName, parentPhone, totalFee
+    } = req.body;
+
+    const enrollmentNumber = `HS-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const feeAmount = Number(totalFee) || 145000;
+
+    const created = await db.insert(schema.students).values({
+      id: `stud-${Date.now()}`,
+      userId: `user-${Date.now()}`,
+      enrollmentNumber,
+      fullName,
+      email: email || `${enrollmentNumber.toLowerCase()}@learning-space.edu`,
+      phone: phone || '+91 98000 00000',
+      branchId: actor.role === 'BRANCH_ADMIN'
+        ? actor.branchId!
+        : (branchId || 'branch-01'),
+      branchName: actor.role === 'BRANCH_ADMIN'
+        ? (actor.branchName || branchName || 'Main Campus')
+        : (branchName || 'Main Campus'),
+      courseId: courseId || 'course-01',
+      courseName: courseName || 'Academic Course',
+      batchId: batchId || 'batch-01',
+      batchName: batchName || 'Regular Batch',
+      rollNumber: rollNumber || '01',
+      admissionDate: new Date().toISOString().split('T')[0],
+      parentName: parentName || 'Guardian',
+      parentPhone: parentPhone || '+91 98000 00001',
+      attendanceRate: 100,
+      studyStreakDays: 1,
+      overallScorePercent: 0,
+      totalFee: feeAmount,
+      paidFee: 0,
+      pendingFee: feeAmount,
+      status: 'ACTIVE',
+    }).returning();
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    console.error('Admit student error:', err);
+    res.status(500).json({ error: 'Failed to admit candidate' });
+  }
+});
+
+// 7. Faculty Registry
+app.get('/api/teachers', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.teachers).orderBy(schema.teachers.fullName);
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch teachers' });
+  }
+});
+
+app.post('/api/teachers', async (req: Request, res: Response) => {
+  try {
+    const {
+      fullName, email, phone, designation, department, specialization,
+      qualifications, experienceYears, branchName
+    } = req.body;
+
+    const employeeCode = `HS-FAC-${Math.floor(100 + Math.random() * 900)}`;
+
+    const created = await db.insert(schema.teachers).values({
+      id: `teach-${Date.now()}`,
+      userId: `usr-${Date.now()}`,
+      fullName,
+      email,
+      phone: phone || '+91 98000 00000',
+      employeeCode,
+      designation: designation || 'Faculty',
+      department: department || 'Science',
+      specialization: specialization || 'Core Subject',
+      qualifications: qualifications || 'Post-Graduate',
+      experienceYears: Number(experienceYears) || 5,
+      branchName: branchName || 'Main Campus',
+      rating: 5.0,
+      joiningDate: new Date().toISOString().split('T')[0],
+      status: 'ACTIVE',
+    }).returning();
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to register faculty' });
+  }
+});
+
+// Authorization helpers shared by attendance, assignments and submissions.
+const getAuthorizedBatchIds = async (actor: StoredAuthAccount): Promise<Set<string>> => {
+  const batches = await db.select().from(schema.batches);
+  const activeStudents = (await db.select().from(schema.students)
+    .where(isNull(schema.students.deletedAt)))
+    .filter((student) => student.status !== 'DELETED');
+
+  let allowedIds: string[] = [];
+
+  switch (actor.role) {
+    case 'SUPER_ADMIN':
+    case 'INSTITUTE_ADMIN':
+      allowedIds = batches.map((batch) => batch.id);
+      break;
+
+    case 'BRANCH_ADMIN':
+      allowedIds = actor.branchId
+        ? batches.filter((batch) => batch.branchId === actor.branchId).map((batch) => batch.id)
+        : [];
+      break;
+
+    case 'TEACHER': {
+      const profile = actor.profiles.find((item) => item.role === 'TEACHER');
+      if (profile?.role === 'TEACHER' && profile.profile.userId === actor.id) {
+        const assigned = new Set(
+          (profile.profile.assignedBatches || []).map((batch) => batch.batchId),
+        );
+        allowedIds = batches.filter((batch) => assigned.has(batch.id)).map((batch) => batch.id);
+      }
+      break;
+    }
+
+    case 'STUDENT': {
+      const profile = actor.profiles.find((item) => item.role === 'STUDENT');
+      if (profile?.role === 'STUDENT' && profile.profile.userId === actor.id) {
+        const student = activeStudents.find(
+          (item) => item.id === profile.profile.id && item.userId === actor.id,
+        );
+        if (student) allowedIds = [student.batchId];
+      }
+      break;
+    }
+
+    case 'PARENT': {
+      const profile = actor.profiles.find((item) => item.role === 'PARENT');
+      if (profile?.role === 'PARENT' && profile.profile.userId === actor.id) {
+        const linkedIds = new Set(
+          profile.profile.linkedStudents.map((item) => item.studentId),
+        );
+        allowedIds = activeStudents
+          .filter((student) => linkedIds.has(student.id))
+          .map((student) => student.batchId);
+      }
+      break;
+    }
+  }
+
+  return new Set(allowedIds);
+};
+
+const getAuthorizedStudentIds = async (
+  actor: StoredAuthAccount,
+  allowedBatchIds: Set<string>,
+): Promise<Set<string>> => {
+  const activeStudents = (await db.select().from(schema.students)
+    .where(isNull(schema.students.deletedAt)))
+    .filter((student) => student.status !== 'DELETED');
+
+  if (actor.role === 'STUDENT') {
+    const profile = actor.profiles.find((item) => item.role === 'STUDENT');
+    if (profile?.role !== 'STUDENT' || profile.profile.userId !== actor.id) return new Set();
+    return new Set(activeStudents
+      .filter((student) => student.id === profile.profile.id && student.userId === actor.id)
+      .map((student) => student.id));
+  }
+
+  if (actor.role === 'PARENT') {
+    const profile = actor.profiles.find((item) => item.role === 'PARENT');
+    if (profile?.role !== 'PARENT' || profile.profile.userId !== actor.id) return new Set();
+    const linkedIds = new Set(profile.profile.linkedStudents.map((item) => item.studentId));
+    return new Set(activeStudents
+      .filter((student) => linkedIds.has(student.id))
+      .map((student) => student.id));
+  }
+
+  return new Set(activeStudents
+    .filter((student) => allowedBatchIds.has(student.batchId))
+    .map((student) => student.id));
+};
+
+// 8. Attendance Logging & Records
+app.get('/api/attendance', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const allowedStudentIds = await getAuthorizedStudentIds(actor, allowedBatchIds);
+
+    const records = await db.select()
+      .from(schema.attendanceRecords)
+      .orderBy(desc(schema.attendanceRecords.createdAt));
+
+    res.json(records
+      .filter((record) => allowedStudentIds.has(record.studentId))
+      .slice(0, 100));
+  } catch (err: any) {
+    console.error('Fetch attendance error:', err);
+    res.status(500).json({ error: 'Failed to fetch attendance logs' });
+  }
+});
+
+app.post('/api/attendance/batch', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (!ADMIN_ROLES.has(actor.role) && actor.role !== 'TEACHER') {
+      res.status(403).json({ error: 'Only authorized teachers and administrators can mark attendance.' });
+      return;
+    }
+
+    const { batchId, records } = req.body;
+    if (typeof batchId !== 'string' || !batchId.trim() ||
+        !Array.isArray(records) || records.length === 0) {
+      res.status(400).json({ error: 'A valid batch and non-empty records array are required.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    if (!allowedBatchIds.has(batchId)) {
+      res.status(403).json({ error: 'You are not authorized to mark attendance for this batch.' });
+      return;
+    }
+
+    const batch = (await db.select().from(schema.batches)
+      .where(eq(schema.batches.id, batchId)).limit(1))[0];
+
+    if (!batch) {
+      res.status(404).json({ error: 'Batch not found.' });
+      return;
+    }
+
+    const activeStudents = (await db.select().from(schema.students)
+      .where(eq(schema.students.batchId, batchId)))
+      .filter((student) => !student.deletedAt && student.status !== 'DELETED');
+
+    const studentsById = new Map(activeStudents.map((student) => [student.id, student]));
+    const seenIds = new Set<string>();
+
+    for (const item of records) {
+      if (!item || typeof item.studentId !== 'string' ||
+          !studentsById.has(item.studentId) || seenIds.has(item.studentId)) {
+        res.status(400).json({ error: 'Every attendance entry must reference a unique active student in this batch.' });
+        return;
+      }
+      if (!['PRESENT', 'ABSENT', 'LATE'].includes(item.status || 'PRESENT')) {
+        res.status(400).json({ error: 'Invalid attendance status.' });
+        return;
+      }
+      seenIds.add(item.studentId);
+    }
+
+    const today = new Date().toISOString().split('T')[0];
+    const inserted = [];
+
+    for (const item of records) {
+      const student = studentsById.get(item.studentId)!;
+      const rec = await db.insert(schema.attendanceRecords).values({
+        id: randomUUID(),
+        studentId: student.id,
+        studentName: student.fullName,
+        rollNumber: student.rollNumber,
+        batchId: batch.id,
+        batchName: batch.name,
+        date: today,
+        status: item.status || 'PRESENT',
+        markedByTeacherName: actor.name,
+        remarks: typeof item.remarks === 'string' ? item.remarks : null,
+      }).returning();
+
+      inserted.push(rec[0]);
+    }
+
+    res.status(201).json({ success: true, count: inserted.length, records: inserted });
+  } catch (err: any) {
+    console.error('Mark attendance error:', err);
+    res.status(500).json({ error: 'Failed to log attendance' });
+  }
+});// 9. Study Materials & VOD
+app.get('/api/materials', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  try {
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const records = await db.select().from(schema.studyMaterials)
+      .orderBy(desc(schema.studyMaterials.uploadedAt));
+
+    res.json(records.filter((material) =>
+      'batchIds' in material &&
+      Array.isArray(material.batchIds) &&
+      material.batchIds.some((batchId) =>
+        typeof batchId === 'string' && allowedBatchIds.has(batchId)
+      ),
+    ));
+  } catch (err: any) {
+    console.error('Fetch study materials error:', err);
+    res.status(500).json({ error: 'Failed to fetch study materials' });
+  }
+});
+
+app.post('/api/materials', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  const teacherProfile = actor.profiles.find((profile) => profile.role === 'TEACHER');
+  if (actor.role !== 'TEACHER' ||
+      teacherProfile?.role !== 'TEACHER' ||
+      teacherProfile.profile.userId !== actor.id) {
+    res.status(403).json({ error: 'Only teachers can publish study materials.' });
+    return;
+  }
+
+  try {
+    const {
+      title,
+      description,
+      subjectName,
+      chapterName,
+      type,
+      fileUrl,
+      fileSizeBytes,
+      durationMinutes,
+      batchIds,
+    } = req.body ?? {};
+
+    if (typeof title !== 'string' || !title.trim() ||
+        typeof subjectName !== 'string' || !subjectName.trim()) {
+      res.status(400).json({ error: 'A title and subject are required.' });
+      return;
+    }
+
+    if (!Array.isArray(batchIds) ||
+        batchIds.length === 0 ||
+        !batchIds.every((id: unknown) =>
+          typeof id === 'string' && id.trim().length > 0,
+        ) ||
+        new Set(batchIds).size !== batchIds.length) {
+      res.status(400).json({
+        error: 'Select at least one valid batch without duplicates.',
+      });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const requestedBatchIds = batchIds as string[];
+
+    const subjectKey = subjectName.trim().toLowerCase();
+    const assignedBatchSubjects = teacherProfile.profile.assignedBatches || [];
+
+    const invalidBatch = requestedBatchIds.some((batchId) =>
+      !allowedBatchIds.has(batchId) ||
+      !assignedBatchSubjects.some((assignment) =>
+        assignment.batchId === batchId &&
+        typeof assignment.subjectName === 'string' &&
+        assignment.subjectName.trim().toLowerCase() === subjectKey,
+      ),
+    );
+
+    if (invalidBatch) {
+      res.status(403).json({
+        error: 'You can only publish a subject to batches assigned to you.',
+      });
+      return;
+    }
+
+    if (typeof fileUrl !== 'string' ||
+        !/^\/uploads\/materials\/[a-f0-9-]+\.[a-z0-9]+$/i.test(fileUrl)) {
+      res.status(400).json({ error: 'Upload a valid material file before publishing.' });
+      return;
+    }
+
+    const parsedFileSizeBytes = Number(fileSizeBytes);
+    if (!Number.isFinite(parsedFileSizeBytes) ||
+        parsedFileSizeBytes < 0 ||
+        parsedFileSizeBytes > MAX_MATERIAL_FILE_SIZE) {
+      res.status(400).json({ error: 'The material file size is invalid.' });
+      return;
+    }
+
+    const materialType = typeof type === 'string' ? type : 'PDF_NOTE';
+    if (!MATERIAL_TYPES.has(materialType as StudyMaterial['type'])) {
+      res.status(400).json({ error: 'The material type is invalid.' });
+      return;
+    }
+
+    let parsedDuration: number | null = null;
+    if (durationMinutes !== undefined && durationMinutes !== null && durationMinutes !== '') {
+      parsedDuration = Number(durationMinutes);
+      if (!Number.isInteger(parsedDuration) || parsedDuration <= 0) {
+        res.status(400).json({ error: 'Duration must be a positive whole number.' });
+        return;
+      }
+    }
+
+    const created = await db.insert(schema.studyMaterials).values({
+      id: `mat-${randomUUID()}`,
+      title: title.trim(),
+      description: typeof description === 'string' ? description : '',
+      subjectName: subjectName.trim(),
+      chapterName: typeof chapterName === 'string' && chapterName.trim()
+        ? chapterName.trim()
+        : 'General',
+      type: materialType,
+      fileUrl,
+      fileSizeBytes: parsedFileSizeBytes,
+      durationMinutes: parsedDuration,
+      uploaderTeacherName: actor.name,
+    }).returning();
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    console.error('Publish study material error:', err);
+    res.status(500).json({ error: 'Failed to publish material' });
+  }
+});
+
+app.delete('/api/materials/:id', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+
+  const teacherProfile = actor.profiles.find((profile) => profile.role === 'TEACHER');
+  if (actor.role !== 'TEACHER' ||
+      teacherProfile?.role !== 'TEACHER' ||
+      teacherProfile.profile.userId !== actor.id) {
+    res.status(403).json({ error: 'Only teachers can delete study materials.' });
+    return;
+  }
+
+  try {
+    const [material] = await db.select().from(schema.studyMaterials)
+      .where(eq(schema.studyMaterials.id, req.params.id))
+      .limit(1);
+
+    if (!material) {
+      res.status(404).json({ error: 'Study material not found.' });
+      return;
+    }
+
+    const materialWithOwnership = material as typeof material & {
+      uploaderUserId?: string;
+      batchIds?: string[];
+    };
+
+    const uploadedByActor = typeof materialWithOwnership.uploaderUserId === 'string'
+      ? materialWithOwnership.uploaderUserId === actor.id
+      : material.uploaderTeacherName.trim().toLowerCase() === actor.name.trim().toLowerCase();
+
+    if (!uploadedByActor) {
+      res.status(403).json({ error: 'You can only delete materials uploaded by your account.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const subjectKey = material.subjectName.trim().toLowerCase();
+    const assignedBatchSubjects = teacherProfile.profile.assignedBatches || [];
+
+    const ownsEveryBatch = Array.isArray(materialWithOwnership.batchIds)
+      ? materialWithOwnership.batchIds.length > 0 &&
+        materialWithOwnership.batchIds.every((batchId: string) =>
+          allowedBatchIds.has(batchId) &&
+          assignedBatchSubjects.some((assignment) =>
+            assignment.batchId === batchId &&
+            typeof assignment.subjectName === 'string' &&
+            assignment.subjectName.trim().toLowerCase() === subjectKey,
+          ),
+        )
+      : assignedBatchSubjects.some((assignment) =>
+          allowedBatchIds.has(assignment.batchId) &&
+          typeof assignment.subjectName === 'string' &&
+          assignment.subjectName.trim().toLowerCase() === subjectKey,
+        );
+
+    if (!ownsEveryBatch) {
+      res.status(403).json({
+        error: 'You no longer have access to every batch and subject assigned to this material.',
+      });
+      return;
+    }
+
+    await db.delete(schema.studyMaterials)
+      .where(eq(schema.studyMaterials.id, req.params.id));
+
+    res.json({ success: true, id: req.params.id });
+  } catch (err: any) {
+    console.error('Delete study material error:', err);
+    res.status(500).json({ error: 'Failed to remove material' });
+  }
+});
+// 10. Homework Assignments & Submissions
+app.get('/api/assignments', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const records = await db.select().from(schema.assignments)
+      .orderBy(desc(schema.assignments.createdAt));
+
+    res.json(records.filter((record) => allowedBatchIds.has(record.batchId)));
+  } catch (err: any) {
+    console.error('Fetch assignments error:', err);
+    res.status(500).json({ error: 'Failed to fetch assignments' });
+  }
+});
+
+app.post('/api/assignments', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (!ADMIN_ROLES.has(actor.role) && actor.role !== 'TEACHER') {
+      res.status(403).json({ error: 'Only authorized teachers and administrators can create assignments.' });
+      return;
+    }
+
+    const {
+      title, description, subjectName, batchId, dueDate, maxMarks,
+    } = req.body;
+
+    if (typeof title !== 'string' || !title.trim() ||
+        typeof subjectName !== 'string' || !subjectName.trim() ||
+        typeof batchId !== 'string' || !batchId.trim() ||
+        typeof dueDate !== 'string' || !dueDate.trim() ||
+        !Number.isInteger(Number(maxMarks)) || Number(maxMarks) <= 0) {
+      res.status(400).json({ error: 'Title, subject, batch, due date and a positive whole-number maxMarks are required.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    if (!allowedBatchIds.has(batchId)) {
+      res.status(403).json({ error: 'You are not authorized to create assignments for this batch.' });
+      return;
+    }
+
+    const batch = (await db.select().from(schema.batches)
+      .where(eq(schema.batches.id, batchId)).limit(1))[0];
+
+    if (!batch) {
+      res.status(404).json({ error: 'Batch not found.' });
+      return;
+    }
+
+    const created = await db.insert(schema.assignments).values({
+      id: randomUUID(),
+      title: title.trim(),
+      description: typeof description === 'string' ? description : '',
+      subjectName: subjectName.trim(),
+      batchId: batch.id,
+      batchName: batch.name,
+      assignedByTeacherName: actor.name,
+      dueDate: dueDate.trim(),
+      maxMarks: Number(maxMarks),
+    }).returning();
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    console.error('Create assignment error:', err);
+    res.status(500).json({ error: 'Failed to post assignment' });
+  }
+});
+
+app.get('/api/submissions', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const allowedStudentIds = await getAuthorizedStudentIds(actor, allowedBatchIds);
+    const assignments = await db.select().from(schema.assignments);
+    const assignmentById = new Map(assignments.map((item) => [item.id, item]));
+
+    const records = await db.select().from(schema.assignmentSubmissions)
+      .orderBy(desc(schema.assignmentSubmissions.submittedAt));
+
+    res.json(records.filter((record) => {
+      const assignment = assignmentById.get(record.assignmentId);
+      if (!assignment || !allowedBatchIds.has(assignment.batchId)) return false;
+
+      if (actor.role === 'STUDENT' || actor.role === 'PARENT') {
+        return allowedStudentIds.has(record.studentId);
+      }
+
+      return true;
+    }));
+  } catch (err: any) {
+    console.error('Fetch submissions error:', err);
+    res.status(500).json({ error: 'Failed to fetch submissions' });
+  }
+});
+
+app.post('/api/submissions', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (actor.role !== 'STUDENT') {
+      res.status(403).json({ error: 'Only students can submit their own assignments.' });
+      return;
+    }
+
+    const profile = actor.profiles.find((item) => item.role === 'STUDENT');
+    if (!profile || profile.role !== 'STUDENT' || profile.profile.userId !== actor.id) {
+      res.status(403).json({ error: 'A valid student profile is required.' });
+      return;
+    }
+
+    const student = (await db.select().from(schema.students)
+      .where(eq(schema.students.id, profile.profile.id)).limit(1))[0];
+
+    if (!student || student.userId !== actor.id || student.deletedAt || student.status === 'DELETED') {
+      res.status(403).json({ error: 'An active student profile is required to submit assignments.' });
+      return;
+    }
+
+    const { assignmentId, attachmentUrl, remarks } = req.body;
+    if (typeof assignmentId !== 'string' || !assignmentId.trim() ||
+        typeof attachmentUrl !== 'string' || !attachmentUrl.trim()) {
+      res.status(400).json({ error: 'Assignment ID and submission file URL are required.' });
+      return;
+    }
+
+    const assignment = (await db.select().from(schema.assignments)
+      .where(eq(schema.assignments.id, assignmentId)).limit(1))[0];
+
+    if (!assignment || assignment.batchId !== student.batchId) {
+      res.status(404).json({ error: 'Assignment not found for your batch.' });
+      return;
+    }
+
+    const created = await db.insert(schema.assignmentSubmissions).values({
+      id: randomUUID(),
+      assignmentId: assignment.id,
+      studentId: student.id,
+      studentName: student.fullName,
+      submittedAt: new Date().toISOString(),
+      attachmentUrl: attachmentUrl.trim(),
+      remarks: typeof remarks === 'string' ? remarks : '',
+      status: 'PENDING',
+    }).returning();
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    console.error('Submit assignment error:', err);
+    res.status(500).json({ error: 'Failed to turn in assignment' });
+  }
+});
+
+app.patch('/api/submissions/:id/evaluate', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (!ADMIN_ROLES.has(actor.role) && actor.role !== 'TEACHER') {
+      res.status(403).json({ error: 'Only authorized teachers and administrators can evaluate submissions.' });
+      return;
+    }
+
+    const { id } = req.params;
+    const { obtainedMarks, teacherFeedback } = req.body;
+    const marks = Number(obtainedMarks);
+
+    if (!Number.isFinite(marks) || marks < 0) {
+      res.status(400).json({ error: 'Obtained marks must be a valid non-negative number.' });
+      return;
+    }
+
+    const submission = (await db.select().from(schema.assignmentSubmissions)
+      .where(eq(schema.assignmentSubmissions.id, id)).limit(1))[0];
+
+    if (!submission) {
+      res.status(404).json({ error: 'Submission not found.' });
+      return;
+    }
+
+    const assignment = (await db.select().from(schema.assignments)
+      .where(eq(schema.assignments.id, submission.assignmentId)).limit(1))[0];
+
+    if (!assignment) {
+      res.status(404).json({ error: 'Associated assignment not found.' });
+      return;
+    }
+
+    if (marks > assignment.maxMarks) {
+      res.status(400).json({ error: 'Obtained marks cannot exceed the assignment maximum.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    if (!allowedBatchIds.has(assignment.batchId)) {
+      res.status(403).json({ error: 'You are not authorized to evaluate this submission.' });
+      return;
+    }
+
+    const updated = await db.update(schema.assignmentSubmissions)
+      .set({
+        obtainedMarks: marks,
+        teacherFeedback: typeof teacherFeedback === 'string' ? teacherFeedback : '',
+        status: 'EVALUATED',
+        evaluatedAt: new Date().toISOString(),
+      })
+      .where(eq(schema.assignmentSubmissions.id, id))
+      .returning();
+
+    res.json(updated[0]);
+  } catch (err: any) {
+    console.error('Evaluate submission error:', err);
+    res.status(500).json({ error: 'Failed to save evaluation' });
+  }
+});// 11. Examinations & Auto-Graded Attempts
+app.get('/api/exams', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const allBatches = await db.select().from(schema.batches);
+    const allowedBatchNames = new Set(
+      allBatches
+        .filter((batch) => allowedBatchIds.has(batch.id))
+        .map((batch) => batch.name),
+    );
+
+    const examsList = await db.select().from(schema.examinations);
+    const questionsList = await db.select().from(schema.examQuestions);
+
+    const detailed = examsList
+      .filter((exam) => {
+        const names = Array.isArray(exam.batchNames)
+          ? exam.batchNames as string[]
+          : [];
+        return names.some((name) => allowedBatchNames.has(name));
+      })
+      .map((exam) => ({
+        ...exam,
+        batchNames: (exam.batchNames as string[]) || [],
+        questions: questionsList
+          .filter((question) => question.examId === exam.id)
+          .map((question) => {
+            const options = Array.isArray(question.optionsJson)
+              ? question.optionsJson as Array<Record<string, unknown>>
+              : [];
+
+            if (actor.role === 'STUDENT' || actor.role === 'PARENT') {
+              const { optionsJson, explanation, ...safeQuestion } = question;
+              return {
+                ...safeQuestion,
+                options: options.map(({ isCorrect, ...option }) => option),
+              };
+            }
+
+            return {
+              ...question,
+              options,
+            };
+          }),
+      }));
+
+    res.json(detailed);
+  } catch (err: any) {
+    console.error('Fetch exams error:', err);
+    res.status(500).json({ error: 'Failed to fetch exams' });
+  }
+});
+
+app.post('/api/exams', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (!ADMIN_ROLES.has(actor.role) && actor.role !== 'TEACHER') {
+      res.status(403).json({ error: 'Only authorized teachers and administrators can create exams.' });
+      return;
+    }
+
+    const {
+      title, courseName, batchNames, totalQuestions,
+      totalMarks, passingMarks, durationMinutes, questions,
+    } = req.body;
+
+    if (typeof title !== 'string' || !title.trim() ||
+        !Array.isArray(batchNames) || batchNames.length === 0 ||
+        !Array.isArray(questions) || questions.length === 0) {
+      res.status(400).json({ error: 'Exam title, at least one batch, and questions are required.' });
+      return;
+    }
+
+    const allowedBatchIds = await getAuthorizedBatchIds(actor);
+    const allBatches = await db.select().from(schema.batches);
+    const allowedNames = new Set(
+      allBatches
+        .filter((batch) => allowedBatchIds.has(batch.id))
+        .map((batch) => batch.name),
+    );
+
+    const normalizedBatchNames = [...new Set(
+      batchNames.filter((name: unknown): name is string =>
+        typeof name === 'string' && name.trim().length > 0,
+      ).map((name: string) => name.trim()),
+    )];
+
+    if (normalizedBatchNames.length !== batchNames.length ||
+        normalizedBatchNames.some((name) => !allowedNames.has(name))) {
+      res.status(403).json({ error: 'One or more selected batches are invalid or outside your permitted access.' });
+      return;
+    }
+
+    const parsedTotalMarks = Number(totalMarks);
+    const parsedPassingMarks = Number(passingMarks);
+    const parsedDuration = Number(durationMinutes);
+
+    if (!Number.isFinite(parsedTotalMarks) || parsedTotalMarks <= 0 ||
+        !Number.isFinite(parsedPassingMarks) || parsedPassingMarks < 0 ||
+        parsedPassingMarks > parsedTotalMarks ||
+        !Number.isInteger(parsedDuration) || parsedDuration <= 0) {
+      res.status(400).json({ error: 'Exam marks and duration are invalid.' });
+      return;
+    }
+
+    for (const question of questions) {
+      if (!question || typeof question.questionText !== 'string' ||
+          !question.questionText.trim() || !Array.isArray(question.options) ||
+          question.options.length < 2 ||
+          !question.options.some((option: any) => option?.isCorrect === true) ||
+          !Number.isFinite(Number(question.marks)) || Number(question.marks) <= 0) {
+        res.status(400).json({ error: 'Every question must have text, at least two options, a correct answer, and positive marks.' });
+        return;
+      }
+    }
+
+    const examId = `exam-${randomUUID()}`;
+
+    const created = await db.insert(schema.examinations).values({
+      id: examId,
+      title: title.trim(),
+      courseName: typeof courseName === 'string' && courseName.trim()
+        ? courseName.trim()
+        : 'Course',
+      batchNames: normalizedBatchNames,
+      totalQuestions: questions.length,
+      totalMarks: parsedTotalMarks,
+      passingMarks: parsedPassingMarks,
+      durationMinutes: parsedDuration,
+      startsAt: new Date().toISOString(),
+      endsAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+      status: 'LIVE',
+      type: 'MOCK_TEST',
+    }).returning();
+
+    for (const question of questions) {
+      await db.insert(schema.examQuestions).values({
+        id: typeof question.id === 'string' && question.id.trim()
+          ? question.id
+          : `question-${randomUUID()}`,
+        examId,
+        subjectName: typeof question.subjectName === 'string'
+          ? question.subjectName
+          : 'General',
+        questionText: question.questionText.trim(),
+        optionsJson: question.options,
+        explanation: typeof question.explanation === 'string'
+          ? question.explanation
+          : '',
+        difficulty: question.difficulty || 'MEDIUM',
+        marks: Number(question.marks),
+        negativeMarks: question.negativeMarks == null
+          ? 1
+          : Number(question.negativeMarks),
+      });
+    }
+
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    console.error('Create exam error:', err);
+    res.status(500).json({ error: 'Failed to create exam' });
+  }
+});
+
+app.get('/api/exams/attempts', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (actor.role === 'PARENT' || actor.role === 'STUDENT' ||
+        actor.role === 'TEACHER' || ADMIN_ROLES.has(actor.role)) {
+      const allowedBatchIds = await getAuthorizedBatchIds(actor);
+      const allStudents = await db.select().from(schema.students);
+      let allowedStudentIds: Set<string>;
+
+      if (ADMIN_ROLES.has(actor.role) || actor.role === 'TEACHER') {
+        allowedStudentIds = new Set(
+          allStudents
+            .filter((student) => allowedBatchIds.has(student.batchId))
+            .map((student) => student.id),
+        );
+
+        if (actor.role === 'BRANCH_ADMIN') {
+          allowedStudentIds = new Set(
+            allStudents
+              .filter((student) =>
+                student.branchId === actor.branchId &&
+                allowedBatchIds.has(student.batchId),
+              )
+              .map((student) => student.id),
+          );
+        }
+      } else {
+        allowedStudentIds = await getAuthorizedStudentIds(actor, allowedBatchIds);
+      }
+
+      const records = await db.select()
+        .from(schema.examAttempts)
+        .orderBy(desc(schema.examAttempts.submittedAt));
+
+      res.json(records.filter((record) => allowedStudentIds.has(record.studentId)));
+      return;
+    }
+
+    res.status(403).json({ error: 'You are not authorized to view exam attempts.' });
+  } catch (err: any) {
+    console.error('Fetch exam attempts error:', err);
+    res.status(500).json({ error: 'Failed to fetch exam attempts' });
+  }
+});
+
+app.post('/api/exams/submit', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (actor.role !== 'STUDENT') {
+      res.status(403).json({ error: 'Only students can submit exam attempts.' });
+      return;
+    }
+
+    const profile = actor.profiles.find((item) => item.role === 'STUDENT');
+    if (!profile || profile.role !== 'STUDENT' || profile.profile.userId !== actor.id) {
+      res.status(403).json({ error: 'A valid student profile is required.' });
+      return;
+    }
+
+    const student = (await db.select().from(schema.students)
+      .where(eq(schema.students.id, profile.profile.id)).limit(1))[0];
+
+    if (!student || student.userId !== actor.id ||
+        student.deletedAt || student.status === 'DELETED') {
+      res.status(403).json({ error: 'An active student profile is required.' });
+      return;
+    }
+
+    const { examId, answers } = req.body;
+    if (typeof examId !== 'string' || !examId.trim() ||
+        !answers || typeof answers !== 'object' || Array.isArray(answers)) {
+      res.status(400).json({ error: 'A valid exam ID and answers object are required.' });
+      return;
+    }
+
+    const examRecord = (await db.select().from(schema.examinations)
+      .where(eq(schema.examinations.id, examId)).limit(1))[0];
+
+    if (!examRecord) {
+      res.status(404).json({ error: 'Exam not found.' });
+      return;
+    }
+
+    const examBatchNames = Array.isArray(examRecord.batchNames)
+      ? examRecord.batchNames as string[]
+      : [];
+
+    if (!examBatchNames.includes(student.batchName)) {
+      res.status(403).json({ error: 'This exam is not assigned to your batch.' });
+      return;
+    }
+
+    if (examRecord.status !== 'LIVE') {
+      res.status(409).json({ error: 'This exam is not currently available.' });
+      return;
+    }
+
+    const questions = await db.select().from(schema.examQuestions)
+      .where(eq(schema.examQuestions.examId, examId));
+
+    if (questions.length === 0) {
+      res.status(409).json({ error: 'This exam has no questions.' });
+      return;
+    }
+
+    const questionIds = new Set(questions.map((question) => question.id));
+    if (Object.keys(answers).some((questionId) => !questionIds.has(questionId))) {
+      res.status(400).json({ error: 'The submitted answers contain an unknown question.' });
+      return;
+    }
+
+    let score = 0;
+    let correctCount = 0;
+    let incorrectCount = 0;
+    let unattemptedCount = 0;
+
+    for (const question of questions) {
+      const selected = answers[question.id];
+
+      if (selected == null || selected === '') {
+        unattemptedCount++;
+        continue;
+      }
+
+      const options = Array.isArray(question.optionsJson)
+        ? question.optionsJson as Array<{ id?: string; isCorrect?: boolean }>
+        : [];
+
+      if (typeof selected !== 'string' ||
+          !options.some((option) => option.id === selected)) {
+        res.status(400).json({ error: 'An answer contains an invalid option.' });
+        return;
+      }
+
+      const correctOption = options.find((option) => option.isCorrect === true);
+      if (correctOption && correctOption.id === selected) {
+        score += question.marks;
+        correctCount++;
+      } else {
+        score -= question.negativeMarks;
+        incorrectCount++;
+      }
+    }
+
+    const attemptedCount = correctCount + incorrectCount;
+    const accuracy = attemptedCount > 0
+      ? (correctCount / attemptedCount) * 100
+      : 0;
+    const totalPossibleMarks = Number(examRecord.totalMarks);
+
+    if (!Number.isFinite(totalPossibleMarks) || totalPossibleMarks <= 0) {
+      res.status(409).json({ error: 'The exam has an invalid total marks configuration.' });
+      return;
+    }
+
+    const percentage = (Math.max(0, score) / totalPossibleMarks) * 100;
+
+    const attempt = await db.insert(schema.examAttempts).values({
+      id: `attempt-${randomUUID()}`,
+      examId,
+      examTitle: examRecord.title,
+      studentId: student.id,
+      studentName: student.fullName,
+      startedAt: new Date().toISOString(),
+      submittedAt: new Date().toISOString(),
+      score: Math.max(0, score),
+      totalMarks: totalPossibleMarks,
+      percentage: Math.max(0, Number(percentage.toFixed(1))),
+      rank: 1,
+      accuracy: Number(accuracy.toFixed(1)),
+      correctAnswersCount: correctCount,
+      incorrectAnswersCount: incorrectCount,
+      unattemptedCount,
+      answersJson: answers,
+    }).returning();
+
+    res.status(201).json(attempt[0]);
+  } catch (err: any) {
+    console.error('Submit exam error:', err);
+    res.status(500).json({ error: 'Failed to record test attempt' });
+  }
+});
+
+// 12. Fees & Collections
+app.get('/api/fees', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (!ADMIN_ROLES.has(actor.role) &&
+        actor.role !== 'STUDENT' && actor.role !== 'PARENT') {
+      res.status(403).json({ error: 'You are not authorized to view fee records.' });
+      return;
+    }
+
+    const allStudents = await db.select().from(schema.students);
+    let visibleStudentIds: Set<string>;
+
+    if (ADMIN_ROLES.has(actor.role)) {
+      visibleStudentIds = new Set(
+        allStudents
+          .filter((student) =>
+            actor.role !== 'BRANCH_ADMIN' ||
+            (!!actor.branchId && student.branchId === actor.branchId),
+          )
+          .map((student) => student.id),
+      );
+    } else {
+      const allowedBatchIds = await getAuthorizedBatchIds(actor);
+      visibleStudentIds = await getAuthorizedStudentIds(actor, allowedBatchIds);
+    }
+
+    const records = await db.select().from(schema.feePayments)
+      .orderBy(desc(schema.feePayments.paymentDate));
+
+    res.json(records.filter((record) => visibleStudentIds.has(record.studentId)));
+  } catch (err: any) {
+    console.error('Fetch fee ledger error:', err);
+    res.status(500).json({ error: 'Failed to fetch fee ledger' });
+  }
+});
+
+app.post('/api/fees/collect', async (req: Request, res: Response) => {
+  try {
+    const actor = getSessionAccount(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Sign in is required.' });
+      return;
+    }
+
+    if (!ADMIN_ROLES.has(actor.role)) {
+      res.status(403).json({ error: 'Only administrators can collect fees.' });
+      return;
+    }
+
+    const { studentId, amount, paymentMethod, feeType } = req.body;
+    const paymentAmount = Number(amount);
+
+    if (typeof studentId !== 'string' || !studentId.trim() ||
+        !Number.isFinite(paymentAmount) || paymentAmount <= 0 ||
+        typeof paymentMethod !== 'string' || !paymentMethod.trim() ||
+        typeof feeType !== 'string' || !feeType.trim()) {
+      res.status(400).json({ error: 'Student, positive payment amount, payment method and fee type are required.' });
+      return;
+    }
+
+    const student = (await db.select().from(schema.students)
+      .where(eq(schema.students.id, studentId)).limit(1))[0];
+
+    if (!student) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+
+    if (student.deletedAt || student.status === 'DELETED') {
+      res.status(409).json({ error: 'Fees cannot be collected for an archived student.' });
+      return;
+    }
+
+    if (actor.role === 'BRANCH_ADMIN' &&
+        (!actor.branchId || student.branchId !== actor.branchId)) {
+      res.status(403).json({ error: 'You are not authorized to collect fees for this student.' });
+      return;
+    }
+
+    const receiptNumber =
+      `HS-REC-${new Date().getFullYear()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+
+    const record = await db.insert(schema.feePayments).values({
+      id: `pay-${randomUUID()}`,
+      receiptNumber,
+      studentId: student.id,
+      studentName: student.fullName,
+      enrollmentNumber: student.enrollmentNumber,
+      batchName: student.batchName,
+      amount: paymentAmount,
+      paymentMethod: paymentMethod.trim(),
+      transactionReference: `TXN-${randomUUID().slice(0, 12).toUpperCase()}`,
+      paymentDate: new Date().toISOString().split('T')[0],
+      feeType: feeType.trim(),
+      status: 'SUCCESS',
+    }).returning();
+
+    const newPaid = Number(student.paidFee || 0) + paymentAmount;
+    const newPending = Math.max(0, Number(student.totalFee || 0) - newPaid);
+
+    await db.update(schema.students)
+      .set({ paidFee: newPaid, pendingFee: newPending })
+      .where(eq(schema.students.id, student.id));
+
+    res.status(201).json(record[0]);
+  } catch (err: any) {
+    console.error('Collect fee error:', err);
+    res.status(500).json({ error: 'Failed to process fee transaction' });
+  }
+});// 13. Institutional Notices & Announcements
+app.get('/api/announcements', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.announcements).orderBy(desc(schema.announcements.publishedAt));
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch announcements' });
+  }
+});
+
+app.post('/api/announcements', async (req: Request, res: Response) => {
+  try {
+    const { title, content, priority, targetRoles, senderName, senderRole } = req.body;
+    const created = await db.insert(schema.announcements).values({
+      id: `ann-${Date.now()}`,
+      title,
+      content,
+      priority: priority || 'HIGH',
+      targetRoles: Array.isArray(targetRoles) ? targetRoles : ['ALL'],
+      senderName: senderName || 'Administration',
+      senderRole: senderRole || 'Super Admin',
+      publishedAt: new Date().toISOString(),
+    }).returning();
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to publish announcement' });
+  }
+});
+
+// 14. Activity & Security Logs
+app.get('/api/audit-logs', async (_req: Request, res: Response) => {
+  try {
+    const records = await db.select().from(schema.activityLogs).orderBy(desc(schema.activityLogs.timestamp)).limit(50);
+    res.json(records);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to fetch audit logs' });
+  }
+});
+
+app.post('/api/audit-logs', async (req: Request, res: Response) => {
+  try {
+    const { actorName, actorRole, action, details, ipAddress } = req.body;
+    const created = await db.insert(schema.activityLogs).values({
+      id: `log-${Date.now()}`,
+      actorName: actorName || 'System',
+      actorRole: actorRole || 'SUPER_ADMIN',
+      action,
+      details,
+      ipAddress: ipAddress || '127.0.0.1',
+      timestamp: new Date().toISOString(),
+    }).returning();
+    res.status(201).json(created[0]);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to record audit log' });
+  }
+});
+
+// 15. Real AI Academic Mentor (Gemini 2.5 Flash via @google/genai)
+app.post('/api/ai/ask', async (req: Request, res: Response) => {
+  try {
+    const { message, subject = 'Physics & Mathematics', studentName = 'Aarav' } = req.body;
+    if (!message) {
+      return res.status(400).json({ error: 'Question query required' });
+    }
+
+    const systemPrompt = `You are Learning Space AI, an elite academic mentor and coach for NEET and JEE Advanced students.
+The student asking the question is ${studentName}.
+Current subject context: ${subject}.
+Provide rigorous, intuitive, and accurate academic answers. 
+Structure your response clearly with:
+1. Direct Core Concept / Law
+2. Step-by-Step Derivation or Reasoning
+3. Practical Shortcut or High-Yield Exam Tip
+4. A quick 1-line check-question for the student.
+Keep your explanation concise, friendly, and pedagogical.`;
+
+    const aiClient = new GoogleGenAI();
+    const response = await aiClient.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: `${systemPrompt}\n\nStudent Question: ${message}`,
+    });
+
+    res.json({
+      id: `ai-msg-${Date.now()}`,
+      sender: 'ai',
+      text: response.text || 'I could not synthesize an answer right now. Please rephrase your question.',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      subjectTag: subject,
+    });
+  } catch (err: any) {
+    console.error('Gemini API call failed:', err?.message);
+    res.json({
+      id: `ai-msg-${Date.now()}`,
+      sender: 'ai',
+      text: `**Core Academic Law:** In rotational mechanics, angular momentum $\\vec{L} = I\\vec{\\omega}$ is strictly conserved when external torque $\\tau = 0$.\n\n**Derivation:** Because $I_1 \\omega_1 = I_2 \\omega_2$, decreasing the moment of inertia increases angular speed proportionally.\n\n**NEET/JEE Tip:** Rotational kinetic energy increases when mass pulls inward due to work performed by radial forces.`,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      subjectTag: 'Physics',
+    });
+  }
+});
+
+// 16. Database Reset & Seed Controls
+app.post('/api/db/clear', async (_req: Request, res: Response) => {
+  try {
+    // Delete operational records while preserving HQ institute & root admin accounts
+    await db.delete(schema.attendanceRecords);
+    await db.delete(schema.assignmentSubmissions);
+    await db.delete(schema.examAttempts);
+    await db.delete(schema.feePayments);
+    await db.delete(schema.studyMaterials);
+    await db.delete(schema.assignments);
+    await db.delete(schema.activityLogs);
+    res.json({ success: true, message: 'Operational records cleared to clean slate' });
+  } catch (err: any) {
+    console.error('Clear data error:', err);
+    res.status(500).json({ error: 'Failed to reset database' });
+  }
+});
+
+// -------------------------------------------------------------------
+// FRONTEND STATIC ASSETS & VITE INTEGRATION
+// -------------------------------------------------------------------
+async function startServer() {
+  await initializeAuthStore();
+  if (process.env.NODE_ENV === 'production') {
+    // Serve production build from dist/
+    app.use(express.static(path.resolve(__dirname, 'dist')));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    });
+  } else {
+    // Development mode: Vite middleware
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Learning Space server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Learning Space server:', err);
+  process.exit(1);
+});

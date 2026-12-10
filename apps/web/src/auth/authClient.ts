@@ -80,3 +80,28 @@ export const signOut = async (): Promise<void> => {
     throw new Error(responseError(payload, `Sign-out failed (HTTP ${response.status}).`));
   }
 };
+
+export const requestPasswordReset = async (role: LoginRole, loginId: string): Promise<void> => {
+  const response = await fetch('/api/auth/forgot-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role, loginId }),
+  });
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(responseError(payload, 'Could not request a password reset.'));
+};
+
+export const resetPassword = async (
+  role: LoginRole,
+  loginId: string,
+  code: string,
+  newPassword: string,
+): Promise<void> => {
+  const response = await fetch('/api/auth/reset-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role, loginId, code, newPassword }),
+  });
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(responseError(payload, 'Could not reset the password.'));
+};

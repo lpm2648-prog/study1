@@ -243,6 +243,7 @@ const isStudyMaterialRecord = (value: unknown): value is StudyMaterial => {
     typeof record.type === 'string' &&
     typeof record.fileUrl === 'string' &&
     typeof record.uploaderTeacherName === 'string' &&
+    (record.uploaderUserId === undefined || typeof record.uploaderUserId === 'string') &&
     typeof record.uploadedAt === 'string' &&
     typeof record.downloadCount === 'number';
 };

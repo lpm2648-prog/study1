@@ -10,13 +10,16 @@ Android secure storage.
   students, teachers, fee records, and audit logs.
 - Branch Admin: branch batches, students, attendance, and fees.
 - Teacher: batches, attendance, study material uploads, assignments and
-  grading, exams, and student questions.
+  grading, exams with question import from text-based PDFs, Google Meet live
+  class scheduling, and student questions.
 - Student: learning materials, timetable, exams and results, assignment
   submissions, teacher Q&A, AI Tutor, and fees.
 - Parent: linked-student overview, attendance, performance, and fees.
 - Announcements, theme switching, and account sign-out.
 
 Workspace records and supported actions use the same API as the website.
+Super Admin and Institute Admin can generate student fee-statement PDFs from
+the Finance tab.
 
 ## Run
 

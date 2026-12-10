@@ -4,7 +4,7 @@
  * assignment submissions, instant AI tutor mentorship, and fee records across all tabs.
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   BookOpen, 
   CalendarCheck, 
@@ -24,11 +24,18 @@ import {
   CreditCard,
   HelpCircle,
   FileCheck2,
-  Target
+  Target,
+  FolderOpen,
 } from 'lucide-react';
 import { useHighStudy } from '../../context/HighStudyContext';
 import { FeeStatementModal } from '../modals/FeeStatementModal';
 import type { Course, FeeComponent, StudyMaterial, Assignment } from '@highstudy/shared-types';
+import {
+  getSharedFileDownloadUrl,
+  loadSharedFiles,
+  loadSharedFolders,
+} from '../../services/fileManagerClient';
+import type { SharedFile, SharedFolder } from '../../services/fileManagerClient';
 
 interface StudentDashboardProps {
   activeTab?: string;
@@ -65,9 +72,34 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
   const [activeLearningTab, setActiveLearningTab] = useState<'NOTES' | 'VIDEOS'>('NOTES');
   const [selectedSubject, setSelectedSubject] = useState<string>('ALL');
+  const [sharedFiles, setSharedFiles] = useState<SharedFile[]>([]);
+  const [sharedFolders, setSharedFolders] = useState<SharedFolder[]>([]);
+  const [sharedFilesLoading, setSharedFilesLoading] = useState(true);
+  const [sharedFilesError, setSharedFilesError] = useState('');
 
-  // Interactive Live Class Modal
-  const [activeLiveClass, setActiveLiveClass] = useState<{ subject: string; teacher: string; room: string } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setSharedFilesLoading(true);
+    Promise.all([loadSharedFiles(), loadSharedFolders()])
+      .then(([files, folders]) => {
+        if (!cancelled) {
+          setSharedFiles(files);
+          setSharedFolders(folders);
+          setSharedFilesError('');
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setSharedFilesError(error instanceof Error ? error.message : 'Could not load shared files.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setSharedFilesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Assignment Submission Modal
   const [selectedAssignmentForSubmission, setSelectedAssignmentForSubmission] = useState<Assignment | null>(null);
@@ -147,6 +179,48 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     const matchesClass = !m.classLevel || !student.classLevel || m.classLevel === student.classLevel;
     return matchesType && matchesSubj && matchesClass;
   });
+  const filteredSharedFiles = sharedFiles
+    .filter((file) => {
+      const extension = file.originalFileName.split('.').pop()?.toLowerCase();
+      const isVideo = file.mimeType.toLowerCase().startsWith('video/') ||
+        ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi'].includes(extension || '');
+      return activeLearningTab === 'VIDEOS' ? isVideo : !isVideo;
+    })
+    .sort((left, right) => new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime());
+  const foldersById = new Map(sharedFolders.map((folder) => [folder.id, folder]));
+  const filesByFolder = new Map<string | null, SharedFile[]>();
+  for (const file of filteredSharedFiles) {
+    const folderId = file.folderId && foldersById.has(file.folderId) ? file.folderId : null;
+    filesByFolder.set(folderId, [...(filesByFolder.get(folderId) || []), file]);
+  }
+  const sharedFileGroups = Array.from(filesByFolder, ([folderId, folderFiles]) => {
+    const folderPath: string[] = [];
+    const seenFolders = new Set<string>();
+    let folder = folderId ? foldersById.get(folderId) : undefined;
+    while (folder && !seenFolders.has(folder.id)) {
+      seenFolders.add(folder.id);
+      folderPath.unshift(folder.name);
+      folder = folder.parentFolderId ? foldersById.get(folder.parentFolderId) : undefined;
+    }
+    return {
+      id: folderId || 'unfiled',
+      title: folderPath.join(' / ') || 'Shared resources',
+      files: folderFiles,
+    };
+  }).sort((left, right) => left.title.localeCompare(right.title));
+
+  const openSharedFile = async (file: SharedFile) => {
+    setSharedFilesError('');
+    const fileTab = window.open('about:blank', '_blank');
+    try {
+      const url = await getSharedFileDownloadUrl(file.id);
+      if (fileTab) fileTab.location.href = url;
+      else window.location.assign(url);
+    } catch (error) {
+      fileTab?.close();
+      setSharedFilesError(error instanceof Error ? error.message : 'Could not open this file.');
+    }
+  };
 
   const handleAssignmentSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -280,70 +354,93 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       {/* TAB: LIVE & SCHEDULE */}
       {(activeTab === 'overview' || activeTab === 'live') && (
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-white">Active Classes &amp; Timetable</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Interactive WebRTC classroom feeds and scheduled physical lectures
-              </p>
-            </div>
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Live Classes &amp; Timetable</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Join scheduled lessons directly through Google Meet.
+            </p>
           </div>
 
-          {timetable.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
-              No live classes scheduled for today. Check back tomorrow!
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {timetable.slice(0, 6).map((slot, idx) => (
-                <div
-                  key={slot.id}
-                  className={`p-4 rounded-xl border space-y-2 text-xs ${
-                    idx === 0
-                      ? 'border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20'
-                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-blue-700 dark:text-blue-300">{slot.subjectName}</span>
-                    {idx === 0 ? (
-                      <span className="text-[10px] text-red-600 font-bold tracking-wider uppercase flex items-center gap-1">
-                        <Video className="w-3 h-3" /> Live Now
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-slate-400 font-mono">{slot.startTime}</span>
-                    )}
-                  </div>
-                  <div className="font-medium text-slate-900 dark:text-white">
-                    {slot.dayOfWeek} Lecture Session
-                  </div>
-                  <div className="text-slate-500 text-[11px]">
-                    {slot.startTime} – {slot.endTime} · {slot.teacherName} · {slot.room}
-                  </div>
-                  {idx === 0 ? (
-                    <button
-                      onClick={() => setActiveLiveClass({
-                        subject: slot.subjectName,
-                        teacher: slot.teacherName,
-                        room: slot.room,
-                      })}
-                      className="w-full mt-2 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg flex items-center justify-center gap-1.5 transition-colors shadow-xs"
-                    >
-                      <Play className="w-3 h-3 fill-current" />
-                      <span>Enter Live Class Stream</span>
-                    </button>
-                  ) : (
-                    <div className="pt-2 text-[11px] text-slate-400 flex items-center gap-1">
-                      <Clock className="w-3 h-3" /> Scheduled class session
-                    </div>
-                  )}
+          {(() => {
+            const today = new Date().toLocaleDateString('en-CA');
+            const now = new Date();
+            const currentTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+            const studentClasses = [...timetable]
+              .filter((slot) => slot.batchId === student.batchId)
+              .sort((a, b) =>
+                `${a.dayOfWeek}T${a.startTime}`.localeCompare(`${b.dayOfWeek}T${b.startTime}`),
+              );
+
+            if (studentClasses.length === 0) {
+              return (
+                <div className="p-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                  No live classes have been scheduled for your batch yet.
                 </div>
-              ))}
-            </div>
-          )}
+              );
+            }
+
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {studentClasses.map((slot) => {
+                  const isToday = slot.dayOfWeek === today;
+                  const isPast = slot.dayOfWeek < today ||
+                    (isToday && slot.endTime <= currentTime);
+                  const isLive = isToday &&
+                    slot.startTime <= currentTime &&
+                    currentTime < slot.endTime;
+                  const meetUrl = slot.liveClassUrl || slot.room;
+                  const validMeetUrl = /^https:\/\/meet\.google\.com\//i.test(meetUrl);
+                  const status = isLive ? 'Live Now' : isPast ? 'Completed' : 'Upcoming';
+
+                  return (
+                    <div
+                      key={slot.id}
+                      className={`p-4 rounded-xl border space-y-3 ${
+                        isLive
+                          ? 'border-emerald-300 dark:border-emerald-900 bg-emerald-50/50 dark:bg-emerald-950/20'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-sm text-slate-900 dark:text-white">
+                          {slot.subjectName}
+                        </span>
+                        <span className={`text-[10px] font-bold uppercase ${
+                          isLive ? 'text-emerald-600' : isPast ? 'text-slate-400' : 'text-blue-600'
+                        }`}>
+                          {status}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        {slot.dayOfWeek} · {slot.startTime}–{slot.endTime}
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Teacher: {slot.teacherName}
+                      </div>
+                      {validMeetUrl && !isPast ? (
+                        <a
+                          href={meetUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`w-full inline-flex justify-center items-center rounded-lg py-2.5 text-xs font-semibold text-white ${
+                            isLive ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-blue-600 hover:bg-blue-700'
+                          }`}
+                        >
+                          {isLive ? 'Join Google Meet' : 'Open Meet Link'}
+                        </a>
+                      ) : (
+                        <p className="text-[11px] text-slate-400">
+                          {isPast ? 'This class has ended.' : 'Meet link is not available.'}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </div>
       )}
-
       {/* TAB: EXAMS / ONLINE TESTS */}
       {(activeTab === 'overview' || activeTab === 'exams') && (
         <div className="space-y-4">
@@ -511,7 +608,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <div>
               <h2 className="text-sm font-bold text-slate-900 dark:text-white">Curriculum Study Resources</h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Notes, formula sheets, and recorded masterclass lessons
+                Notes, formula sheets, recorded lessons, and files shared by your teachers
               </p>
             </div>
 
@@ -548,7 +645,18 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
           </div>
 
-          {filteredMaterials.length === 0 ? (
+          {sharedFilesError && (
+            <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
+              Could not load shared files: {sharedFilesError}
+            </p>
+          )}
+          {sharedFilesLoading && (
+            <p role="status" className="text-center text-xs text-slate-500">Loading shared files…</p>
+          )}
+          {filteredMaterials.length === 0 &&
+          filteredSharedFiles.length === 0 &&
+          !sharedFilesLoading &&
+          !sharedFilesError ? (
             <div className="p-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
               No study materials uploaded under this filter yet.
             </div>
@@ -581,6 +689,56 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     </button>
                   </div>
                 </div>
+              ))}
+              {sharedFileGroups.map((group) => (
+                <section key={group.id} className="space-y-2 md:col-span-2">
+                  <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                    <FolderOpen className="h-4 w-4 text-amber-500" />
+                    {group.title}
+                  </h3>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {group.files.map((file) => {
+                      const extension = file.originalFileName.split('.').pop()?.toLowerCase();
+                      const isVideo = file.mimeType.toLowerCase().startsWith('video/') ||
+                        ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi'].includes(extension || '');
+                      const ResourceIcon = isVideo ? Video : FileText;
+                      return (
+                        <div
+                          key={`shared-${file.id}`}
+                          className="flex flex-col justify-between space-y-2 rounded-xl border border-slate-200 bg-slate-50/50 p-4 text-xs dark:border-slate-800 dark:bg-slate-800/40"
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-1.5 font-semibold text-blue-600 dark:text-blue-400">
+                                <ResourceIcon className="h-4 w-4" />
+                                {isVideo ? 'Video lesson' : 'Shared file'}
+                              </span>
+                              <span className="shrink-0 text-[10px] text-slate-400">
+                                {(file.fileSizeBytes / 1024 / 1024).toFixed(1)} MB
+                              </span>
+                            </div>
+                            <h4 className="break-words font-bold leading-snug text-slate-900 dark:text-white">
+                              {file.originalFileName}
+                            </h4>
+                          </div>
+                          <div className="flex items-center justify-between border-t border-slate-200/60 pt-2 dark:border-slate-700/60">
+                            <span className="text-[10px] text-slate-400">
+                              {new Date(file.updatedAt).toLocaleDateString()}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void openSharedFile(file)}
+                              className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-semibold text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600"
+                            >
+                              <Download className="h-3 w-3" />
+                              Open file
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
               ))}
             </div>
           )}
@@ -770,51 +928,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 </div>
               ))
             )}
-          </div>
-        </div>
-      )}
-
-      {/* Interactive Live Classroom Feed Modal */}
-      {activeLiveClass && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs">
-          <div className="w-full max-w-3xl bg-slate-900 text-white rounded-2xl overflow-hidden shadow-2xl border border-slate-800 flex flex-col">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-950">
-              <div className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" />
-                <span className="font-bold text-sm">{activeLiveClass.subject}</span>
-              </div>
-              <button onClick={() => setActiveLiveClass(null)} className="p-1 text-slate-400 hover:text-white">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-8 bg-slate-950 flex flex-col items-center justify-center space-y-4 min-h-[340px] text-center">
-              <div className="w-16 h-16 rounded-2xl bg-blue-600 flex items-center justify-center text-white shadow-lg">
-                <Video className="w-8 h-8" />
-              </div>
-              <div className="space-y-1">
-                <h3 className="text-base font-bold text-white">Live Whiteboard &amp; Audio Stream Connected</h3>
-                <p className="text-xs text-slate-400 max-w-md">
-                  Instructed by {activeLiveClass.teacher} from {activeLiveClass.room}. Stream latency: 45ms.
-                </p>
-              </div>
-              <div className="flex items-center gap-3 pt-2 text-xs font-mono text-emerald-400">
-                <span>HD 1080p 60FPS</span>
-                <span aria-hidden="true">·</span>
-                <span>Audio Encrypted</span>
-                <span aria-hidden="true">·</span>
-                <span>Active Attendees: 46</span>
-              </div>
-            </div>
-
-            <div className="flex justify-end px-6 py-3 border-t border-slate-800 bg-slate-950">
-              <button
-                onClick={() => setActiveLiveClass(null)}
-                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg"
-              >
-                Leave Classroom
-              </button>
-            </div>
           </div>
         </div>
       )}

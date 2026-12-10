@@ -19,6 +19,7 @@ import {
   ClipboardList,
   Sparkles,
   MessageCircle,
+  Files,
 } from 'lucide-react';
 
 interface RoleSidebarProps {
@@ -45,6 +46,7 @@ export const RoleSidebar: React.FC<RoleSidebarProps> = ({
           { id: 'teachers', label: 'Faculty Directory', icon: <Users className="w-4 h-4" /> },
           { id: 'finance', label: 'Fees & Collections', icon: <CreditCard className="w-4 h-4" /> },
           { id: 'audit', label: 'Security & Logs', icon: <ClipboardList className="w-4 h-4" /> },
+          { id: 'files', label: 'File Manager', icon: <Files className="w-4 h-4" /> },
         ];
       case 'BRANCH_ADMIN':
         return [
@@ -53,6 +55,7 @@ export const RoleSidebar: React.FC<RoleSidebarProps> = ({
           { id: 'students', label: 'Enrolled Students', icon: <GraduationCap className="w-4 h-4" /> },
           { id: 'attendance', label: 'Attendance Desk', icon: <CalendarCheck className="w-4 h-4" /> },
           { id: 'fees', label: 'Branch Fee Counter', icon: <CreditCard className="w-4 h-4" /> },
+          { id: 'files', label: 'File Manager', icon: <Files className="w-4 h-4" /> },
         ];
       case 'TEACHER':
         return [
@@ -60,9 +63,11 @@ export const RoleSidebar: React.FC<RoleSidebarProps> = ({
           { id: 'batches', label: 'My Batches & Students', icon: <Users className="w-4 h-4" /> },
           { id: 'attendance', label: 'Mark Attendance', icon: <CalendarCheck className="w-4 h-4" /> },
           { id: 'materials', label: 'Study Materials & VOD', icon: <BookOpen className="w-4 h-4" /> },
+          { id: 'live', label: 'Live Classes', icon: <CalendarCheck className="w-4 h-4" /> },
           { id: 'assignments', label: 'Assignment Grading', icon: <FileCheck2 className="w-4 h-4" /> },
           { id: 'exams', label: 'Test Creation Desk', icon: <ClipboardList className="w-4 h-4" /> },
           { id: 'qna', label: 'Student Q&A', icon: <MessageCircle className="w-4 h-4" /> },
+          { id: 'files', label: 'File Manager', icon: <Files className="w-4 h-4" /> },
         ];
       case 'STUDENT':
         return [

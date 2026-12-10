@@ -33,6 +33,17 @@ interface TeacherDashboardProps {
   activeTab?: string;
 }
 
+const getMaterialOpenUrl = (fileUrl: string): string => {
+  const prefix = '/uploads/materials/';
+  if (!fileUrl.startsWith(prefix)) return fileUrl;
+
+  const filename = fileUrl.slice(prefix.length);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]+$/i.test(filename)) {
+    return fileUrl;
+  }
+
+  return `/api/materials/download/${encodeURIComponent(filename)}`;
+};
 const getCourseTargetLabel = (target?: string): string => {
   if (!target) return '';
   const courseTarget = COURSE_TARGETS.find((item) => item === target);
@@ -564,7 +575,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
                   <div className="flex items-center gap-3">
                     {mat.fileUrl && (
                       <a
-                        href={mat.fileUrl}
+                        href={getMaterialOpenUrl(mat.fileUrl)}
                         target="_blank"
                         rel="noreferrer"
                         className="font-semibold text-blue-600 hover:underline"

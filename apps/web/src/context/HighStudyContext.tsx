@@ -24,12 +24,25 @@ import {
   FeeComponent,
   Announcement,
   ActivityLog,
-  TimetableSlot,
   User,
   UserRole,
   QuestionTeacherOption,
   StudentTeacherQuestion,
 } from '@highstudy/shared-types';
+
+interface WebTimetableSlot {
+  id: string;
+  batchId: string;
+  batchName?: string;
+  dayOfWeek: string;
+  startTime: string;
+  endTime: string;
+  subjectName: string;
+  teacherName: string;
+  room: string;
+  isLiveClass?: boolean;
+  liveClassUrl?: string;
+}
 
 interface HighStudyContextType {
   // State Entities
@@ -50,7 +63,7 @@ interface HighStudyContextType {
   feePayments: FeePaymentRecord[];
   announcements: Announcement[];
   activityLogs: ActivityLog[];
-  timetable: TimetableSlot[];
+  timetable: WebTimetableSlot[];
   questionTeachers: QuestionTeacherOption[];
   studentTeacherQuestions: StudentTeacherQuestion[];
   currentUser: User;
@@ -81,6 +94,15 @@ interface HighStudyContextType {
   submitAssignment: (assignmentId: string, studentId: string, studentName: string, attachmentUrl: string, remarks?: string) => Promise<void>;
   evaluateSubmission: (submissionId: string, obtainedMarks: number, teacherFeedback: string) => Promise<void>;
   createExam: (exam: any) => Promise<void>;
+  createLiveClass: (input: {
+    batchId: string;
+    dayOfWeek: string;
+    startTime: string;
+    endTime: string;
+    subjectName: string;
+    teacherName?: string;
+    meetUrl: string;
+  }) => Promise<WebTimetableSlot>;
   refreshStudentTeacherQuestions: () => Promise<void>;
   askTeacherQuestion: (input: { teacherUserId: string; subjectName: string; questionText: string }) => Promise<void>;
   answerStudentQuestion: (questionId: string, answerText: string) => Promise<void>;
@@ -127,7 +149,7 @@ interface LocalData {
   feePayments: FeePaymentRecord[];
   announcements: Announcement[];
   activityLogs: ActivityLog[];
-  timetable: TimetableSlot[];
+  timetable: WebTimetableSlot[];
   users: User[];
 }
 
@@ -349,6 +371,50 @@ const fetchExaminations = async (): Promise<Examination[]> => {
   return payload.map(normalizeExamination);
 };
 
+const isWebTimetableSlot = (value: unknown): value is WebTimetableSlot =>
+  typeof value === 'object' &&
+  value !== null &&
+  'id' in value && typeof value.id === 'string' &&
+  'batchId' in value && typeof value.batchId === 'string' &&
+  'dayOfWeek' in value && typeof value.dayOfWeek === 'string' &&
+  'startTime' in value && typeof value.startTime === 'string' &&
+  'endTime' in value && typeof value.endTime === 'string' &&
+  'subjectName' in value && typeof value.subjectName === 'string' &&
+  'teacherName' in value && typeof value.teacherName === 'string' &&
+  'room' in value && typeof value.room === 'string';
+
+const normalizeWebTimetableSlot = (value: unknown): WebTimetableSlot => {
+  if (!isWebTimetableSlot(value)) {
+    throw new Error('The server returned invalid timetable data.');
+  }
+
+  const meetUrl = value.room;
+  const isGoogleMeet = /^https:\/\/meet\.google\.com\//i.test(meetUrl);
+
+  return {
+    ...value,
+    isLiveClass: isGoogleMeet,
+    liveClassUrl: isGoogleMeet ? meetUrl : undefined,
+  };
+};
+
+const fetchTimetable = async (): Promise<WebTimetableSlot[]> => {
+  const response = await fetch('/api/timetable');
+  const payload: unknown = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    throw new Error(
+      getResponseError(payload, `Could not load timetable (HTTP ${response.status}).`),
+    );
+  }
+
+  if (!Array.isArray(payload)) {
+    throw new Error('The server returned invalid timetable data.');
+  }
+
+  return payload.map(normalizeWebTimetableSlot);
+};
+
 const isQuestionTeacherOption = (value: unknown): value is QuestionTeacherOption =>
   typeof value === 'object' && value !== null &&
   'userId' in value && typeof value.userId === 'string' &&
@@ -556,6 +622,17 @@ export const HighStudyProvider: React.FC<{
       const stored = mergeAuthProfiles(readLocalData(), initialProfiles);
       let materials = stored.materials;
       let exams = stored.exams;
+      let timetable = stored.timetable;
+
+      try {
+        timetable = await fetchTimetable();
+      } catch (error) {
+        console.error(
+          "Failed to load the server timetable; retaining the browser's saved copy:",
+          error,
+        );
+      }
+
       try {
         const shared = await getSharedMaterials();
         materials = !shared.initialized && stored.materials.length > 0
@@ -571,7 +648,7 @@ export const HighStudyProvider: React.FC<{
       } catch (error) {
         console.error("Failed to sync examinations; using this browser's saved copy:", error);
       }
-      persistData({ ...stored, materials, exams });
+      persistData({ ...stored, materials, exams, timetable });
     } finally {
       setIsLoading(false);
     }
@@ -1214,6 +1291,42 @@ export const HighStudyProvider: React.FC<{
     updateCollection('exams', (exams) => [exam, ...exams]);
   };
 
+  const createLiveClass = async (input: {
+    batchId: string;
+    dayOfWeek: string;
+    startTime: string;
+    endTime: string;
+    subjectName: string;
+    teacherName?: string;
+    meetUrl: string;
+  }): Promise<WebTimetableSlot> => {
+    const response = await fetch('/api/timetable', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...input,
+        liveClassUrl: input.meetUrl,
+      }),
+    });
+
+    const payload: unknown = await response.json().catch(() => null);
+
+    if (!response.ok) {
+      throw new Error(
+        getResponseError(payload, `Could not schedule live class (HTTP ${response.status}).`),
+      );
+    }
+
+    const savedClass = normalizeWebTimetableSlot(payload);
+
+    updateCollection('timetable', (items) => [
+      savedClass,
+      ...items.filter((item) => item.id !== savedClass.id),
+    ]);
+
+    return savedClass;
+  };
+
   const recordExamAttempt = async (attemptData: {
     examId: string;
     studentId: string;
@@ -1406,6 +1519,7 @@ export const HighStudyProvider: React.FC<{
         submitAssignment,
         evaluateSubmission,
         createExam,
+        createLiveClass,
         refreshStudentTeacherQuestions,
         askTeacherQuestion,
         answerStudentQuestion,

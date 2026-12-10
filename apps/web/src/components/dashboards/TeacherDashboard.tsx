@@ -4,7 +4,7 @@
  * assignment evaluations, curriculum management, and exam desk across all tabs.
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Users, 
   BookOpen, 
@@ -22,15 +22,25 @@ import {
   Trash2,
   MessageCircle,
   FileUp,
+  FolderOpen,
+  FileText,
+  Video,
 } from 'lucide-react';
 import { useHighStudy } from '../../context/HighStudyContext';
 import { UploadMaterialModal } from '../modals/UploadMaterialModal';
-import { COURSE_TARGETS, COURSE_TARGET_LABELS, getCourseTargetForCourse } from '@highstudy/shared-types';
+import { CLASS_LEVELS, COURSE_TARGETS, COURSE_TARGET_LABELS, getCourseTargetForCourse } from '@highstudy/shared-types';
 import type { AssignmentSubmission, Batch, CourseTarget } from '@highstudy/shared-types';
 import type { QuestionDraft } from '../../utils/parseQuestionPdf';
+import {
+  loadSharedFiles,
+  loadSharedFolders,
+  type SharedFile,
+  type SharedFolder,
+} from '../../services/fileManagerClient';
 
 interface TeacherDashboardProps {
   activeTab?: string;
+  onOpenFileManager?: () => void;
 }
 
 const getCourseTargetLabel = (target?: string): string => {
@@ -39,10 +49,15 @@ const getCourseTargetLabel = (target?: string): string => {
   return courseTarget ? COURSE_TARGET_LABELS[courseTarget] : target;
 };
 
-export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 'overview' }) => {
+export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
+  activeTab = 'overview',
+  onOpenFileManager,
+}) => {
   const { 
-    batches, 
+    batches,
     courses,
+    timetable,
+    createLiveClass,
     subjects,
     students, 
     materials, 
@@ -70,8 +85,41 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
     batches.map(getBatchTarget).find((target): target is CourseTarget => Boolean(target)) || '10th';
   const [selectedBatchId, setSelectedBatchId] = useState<string>(batches[0]?.id || '');
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
+  const [fileManagerFolders, setFileManagerFolders] = useState<SharedFolder[]>([]);
+  const [fileManagerFiles, setFileManagerFiles] = useState<SharedFile[]>([]);
+  const [fileManagerLoading, setFileManagerLoading] = useState(true);
+
+  useEffect(() => {
+    if (activeTab !== 'materials' && activeTab !== 'overview') return;
+    let cancelled = false;
+    setFileManagerLoading(true);
+    Promise.all([loadSharedFolders(), loadSharedFiles()])
+      .then(([folders, files]) => {
+        if (cancelled) return;
+        setFileManagerFolders(folders);
+        setFileManagerFiles(files);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) console.error('Could not load file manager summary:', error);
+      })
+      .finally(() => {
+        if (!cancelled) setFileManagerLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
   const [isAddAsnOpen, setIsAddAsnOpen] = useState(false);
   const [attendanceSavedMessage, setAttendanceSavedMessage] = useState<string | null>(null);
+  const [liveBatchId, setLiveBatchId] = useState<string>(batches[0]?.id || '');
+  const [liveDate, setLiveDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [liveStartTime, setLiveStartTime] = useState('10:00');
+  const [liveEndTime, setLiveEndTime] = useState('11:00');
+  const [liveSubject, setLiveSubject] = useState('');
+  const [liveMeetUrl, setLiveMeetUrl] = useState('');
+  const [liveClassError, setLiveClassError] = useState('');
+  const [liveClassMessage, setLiveClassMessage] = useState('');
+  const [isSchedulingLiveClass, setIsSchedulingLiveClass] = useState(false);
 
   // Filter students by selected batch, or show all if batch has no explicit filter
   const batchStudents = students.filter((s) => !selectedBatchId || s.batchId === selectedBatchId);
@@ -305,11 +353,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
 
         <div className="flex items-center gap-2">
           <button
-            onClick={() => setIsUploadModalOpen(true)}
+            onClick={() => onOpenFileManager?.()}
             className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors whitespace-nowrap"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>Upload Material / VOD</span>
+            <span>Open File Manager</span>
           </button>
 
           <button
@@ -532,71 +580,254 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ activeTab = 
         </div>
       )}
 
+      {/* Live Class Scheduler */}
+      {activeTab === 'live' && (
+        <div className="space-y-5">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-2">
+            <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Video className="w-5 h-5 text-blue-600" />
+              Schedule a Google Meet Class
+            </h2>
+            <p className="text-xs text-slate-500">
+              Create a live class for one of your assigned batches. Students will see the schedule in their dashboard.
+            </p>
+
+            <form
+              className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                setLiveClassError('');
+                setLiveClassMessage('');
+
+                if (!liveBatchId || !liveSubject.trim() || !liveMeetUrl.trim()) {
+                  setLiveClassError('Complete all required fields.');
+                  return;
+                }
+
+                setIsSchedulingLiveClass(true);
+                try {
+                  await createLiveClass({
+                    batchId: liveBatchId,
+                    dayOfWeek: liveDate,
+                    startTime: liveStartTime,
+                    endTime: liveEndTime,
+                    subjectName: liveSubject.trim(),
+                    meetUrl: liveMeetUrl.trim(),
+                  });
+                  setLiveClassMessage('Live class scheduled successfully.');
+                  setLiveMeetUrl('');
+                } catch (error) {
+                  setLiveClassError(
+                    error instanceof Error ? error.message : 'Could not schedule the live class.',
+                  );
+                } finally {
+                  setIsSchedulingLiveClass(false);
+                }
+              }}
+            >
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300 space-y-1">
+                Batch *
+                <select
+                  required
+                  value={liveBatchId}
+                  onChange={(event) => setLiveBatchId(event.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2.5 text-slate-900 dark:text-white"
+                >
+                  <option value="">Select batch</option>
+                  {batches.map((batch) => (
+                    <option key={batch.id} value={batch.id}>{batch.name}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300 space-y-1">
+                Subject *
+                <input
+                  required
+                  value={liveSubject}
+                  onChange={(event) => setLiveSubject(event.target.value)}
+                  placeholder="Enter your assigned subject"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2.5 text-slate-900 dark:text-white"
+                />
+              </label>
+
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300 space-y-1">
+                Class date *
+                <input
+                  required
+                  type="date"
+                  min={new Date().toISOString().slice(0, 10)}
+                  value={liveDate}
+                  onChange={(event) => setLiveDate(event.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2.5 text-slate-900 dark:text-white"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300 space-y-1">
+                  Start time *
+                  <input
+                    required
+                    type="time"
+                    value={liveStartTime}
+                    onChange={(event) => setLiveStartTime(event.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2.5 text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300 space-y-1">
+                  End time *
+                  <input
+                    required
+                    type="time"
+                    value={liveEndTime}
+                    onChange={(event) => setLiveEndTime(event.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2.5 text-slate-900 dark:text-white"
+                  />
+                </label>
+              </div>
+
+              <label className="md:col-span-2 text-xs font-medium text-slate-600 dark:text-slate-300 space-y-1">
+                Google Meet URL *
+                <input
+                  required
+                  type="url"
+                  value={liveMeetUrl}
+                  onChange={(event) => setLiveMeetUrl(event.target.value)}
+                  placeholder="https://meet.google.com/..."
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2.5 text-slate-900 dark:text-white"
+                />
+              </label>
+
+              {liveClassError && (
+                <p role="alert" className="md:col-span-2 text-xs text-red-600">{liveClassError}</p>
+              )}
+              {liveClassMessage && (
+                <p role="status" className="md:col-span-2 text-xs text-emerald-600">{liveClassMessage}</p>
+              )}
+
+              <div className="md:col-span-2 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={isSchedulingLiveClass || batches.length === 0}
+                  className="px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold"
+                >
+                  {isSchedulingLiveClass ? 'Scheduling...' : 'Schedule Live Class'}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              Scheduled Live Classes
+            </h2>
+            {timetable.length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-200 dark:border-slate-700 rounded-lg">
+                No live classes scheduled yet.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {[...timetable]
+                  .sort((a, b) =>
+                    `${a.dayOfWeek}T${a.startTime}`.localeCompare(`${b.dayOfWeek}T${b.startTime}`),
+                  )
+                  .map((slot) => {
+                    const meetUrl = slot.liveClassUrl || slot.room;
+                    const validMeetUrl = /^https:\/\/meet\.google\.com\//i.test(meetUrl);
+                    const batchName = slot.batchName || batches.find((batch) => batch.id === slot.batchId)?.name || 'Batch';
+
+                    return (
+                      <div key={slot.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-lg border border-slate-200 dark:border-slate-700">
+                        <div className="space-y-1">
+                          <div className="font-semibold text-sm text-slate-900 dark:text-white">{slot.subjectName}</div>
+                          <div className="text-xs text-slate-500">
+                            {batchName} · {slot.dayOfWeek} · {slot.startTime}–{slot.endTime}
+                          </div>
+                        </div>
+                        {validMeetUrl && (
+                          <a
+                            href={meetUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs font-semibold text-blue-600 hover:underline"
+                          >
+                            Open Google Meet
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Materials List Section (if activeTab is 'materials' or 'overview') */}
       {(activeTab === 'materials' || activeTab === 'overview') && (
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-white">Uploaded Study Materials &amp; VODs</h2>
-              <p className="text-xs text-slate-500">Resources published by faculty</p>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">Learning Space Files</h2>
+              <p className="text-xs text-slate-500">Files and folders from the shared file manager</p>
             </div>
             <button
-              onClick={() => setIsUploadModalOpen(true)}
+              type="button"
+              onClick={() => onOpenFileManager?.()}
               className="text-xs text-blue-600 dark:text-blue-400 font-semibold hover:underline"
             >
-              + Upload New Resource
+              Open File Manager
             </button>
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {materials.map((mat) => (
-              <div key={mat.id} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 text-xs space-y-1.5 flex flex-col justify-between">
-                <div>
-                  <div className="flex justify-between">
-                    <span className="font-semibold text-blue-600">
-                      {mat.subjectName}{mat.classLevel ? ` · ${mat.classLevel}` : ''}
-                    </span>
-                    <span className="font-mono text-[10px] text-slate-400">{mat.type.replace('_', ' ')}</span>
-                  </div>
-                  <div className="font-bold text-slate-900 dark:text-white">{mat.title}</div>
-                  <div className="text-[11px] text-slate-500 line-clamp-1">{mat.description}</div>
-                </div>
-
-                <div className="pt-2 border-t border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between">
-                  <span className="text-[10px] text-slate-400 font-mono">
-                    {mat.fileSizeBytes !== undefined
-                      ? mat.fileSizeBytes >= 1024 * 1024 * 1024
-                        ? `${(mat.fileSizeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
-                        : `${(mat.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB`
-                      : `${mat.durationMinutes} mins`}
+          {fileManagerLoading ? (
+            <div className="py-8 text-center text-xs text-slate-400">Loading file manager…</div>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenFileManager?.()}
+                className="grid w-full grid-cols-2 gap-3 text-left"
+              >
+                <span className="rounded-xl border border-slate-200 bg-slate-50/40 p-4 dark:border-slate-800 dark:bg-slate-800/20">
+                  <span className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
+                    <FolderOpen className="h-4 w-4 text-amber-500" />
+                    Folders
                   </span>
-                  <div className="flex items-center gap-3">
-                    {mat.fileUrl && (
-                      <a
-                        href={mat.fileUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="font-semibold text-blue-600 hover:underline"
+                  <span className="mt-2 block text-2xl font-bold text-slate-900 dark:text-white">
+                    {fileManagerFolders.length}
+                  </span>
+                </span>
+                <span className="rounded-xl border border-slate-200 bg-slate-50/40 p-4 dark:border-slate-800 dark:bg-slate-800/20">
+                  <span className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
+                    <FileText className="h-4 w-4 text-blue-600" />
+                    Files
+                  </span>
+                  <span className="mt-2 block text-2xl font-bold text-slate-900 dark:text-white">
+                    {fileManagerFiles.length}
+                  </span>
+                </span>
+              </button>
+              {fileManagerFiles.length > 0 && (
+                <div className="space-y-2">
+                  {fileManagerFiles
+                    .slice()
+                    .sort((left, right) => new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime())
+                    .slice(0, 5)
+                    .map((file) => (
+                      <button
+                        type="button"
+                        key={file.id}
+                        onClick={() => onOpenFileManager?.()}
+                        className="flex w-full items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-left text-xs hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800"
                       >
-                        Open
-                      </a>
-                    )}
-                    <button
-                      onClick={() => {
-                        void deleteStudyMaterial(mat.id).catch((error: unknown) => {
-                          console.error('Failed to remove shared study material:', error);
-                        });
-                      }}
-                      className="text-red-500 hover:text-red-700 p-1"
-                      title="Remove resource"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                        <span className="truncate font-semibold text-slate-800 dark:text-slate-200">{file.originalFileName}</span>
+                        <span className="ml-3 shrink-0 text-slate-400">Open</span>
+                      </button>
+                    ))}
                 </div>
-              </div>
-            ))}
-          </div>
+              )}
+            </>
+          )}
         </div>
       )}
 

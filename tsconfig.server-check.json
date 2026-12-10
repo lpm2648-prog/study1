@@ -1,0 +1,20 @@
+﻿{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "allowJs": false,
+    "noEmit": true
+  },
+  "files": [
+    "server.ts"
+  ],
+  "include": [
+    "server.ts",
+    "src/**/*.ts",
+    "packages/shared-types/src/**/*.ts"
+  ],
+  "exclude": [
+    "apps/mobile/build",
+    "node_modules",
+    "dist"
+  ]
+}

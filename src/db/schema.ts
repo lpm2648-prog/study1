@@ -142,10 +142,12 @@ export const students = pgTable('students', {
   attendanceRate: doublePrecision('attendance_rate').default(100),
   studyStreakDays: integer('study_streak_days').default(1),
   overallScorePercent: doublePrecision('overall_score_percent').default(0),
+
   totalFee: doublePrecision('total_fee').notNull(),
   paidFee: doublePrecision('paid_fee').default(0).notNull(),
   pendingFee: doublePrecision('pending_fee').notNull(),
   status: text('status').default('ACTIVE').notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
 });
 
 // 10. Teacher Profiles
@@ -323,4 +325,57 @@ export const activityLogs = pgTable('activity_logs', {
   details: text('details').notNull(),
   ipAddress: text('ip_address'),
   timestamp: text('timestamp').notNull(),
+});
+// ==========================================
+// 22. SHARED FILE & FOLDER STORAGE
+// ==========================================
+
+// Folder hierarchy and ownership.
+// parentFolderId is null for a root folder.
+export const fileFolders = pgTable('file_folders', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  parentFolderId: text('parent_folder_id'),
+  instituteId: text('institute_id'),
+  branchId: text('branch_id'),
+  ownerUserId: text('owner_user_id').notNull(),
+  ownerRole: text('owner_role').notNull(),
+  createdByUserId: text('created_by_user_id').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at'),
+});
+
+// File metadata. Actual file bytes remain in private Tigris storage.
+export const fileObjects = pgTable('file_objects', {
+  id: text('id').primaryKey(),
+  folderId: text('folder_id'),
+  instituteId: text('institute_id'),
+  branchId: text('branch_id'),
+  ownerUserId: text('owner_user_id').notNull(),
+  uploadedByUserId: text('uploaded_by_user_id').notNull(),
+  originalFileName: text('original_file_name').notNull(),
+  storageKey: text('storage_key').notNull().unique(),
+  mimeType: text('mime_type').notNull(),
+  fileSizeBytes: doublePrecision('file_size_bytes').notNull(),
+  checksum: text('checksum'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at'),
+});
+
+// Explicit sharing rules for folders and files.
+// targetType examples: ROLE, USER, BATCH, BRANCH, COURSE, COURSE_BRANCH, INSTITUTE.
+// permission examples: VIEW, DOWNLOAD, EDIT, MANAGE.
+export const fileShares = pgTable('file_shares', {
+  id: text('id').primaryKey(),
+  resourceType: text('resource_type').notNull(), // FILE or FOLDER
+  resourceId: text('resource_id').notNull(),
+  targetType: text('target_type').notNull(),
+  targetId: text('target_id').notNull(),
+  permission: text('permission').notNull(),
+  createdByUserId: text('created_by_user_id').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  expiresAt: timestamp('expires_at'),
+  isActive: boolean('is_active').default(true).notNull(),
 });

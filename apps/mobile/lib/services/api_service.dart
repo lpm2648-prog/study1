@@ -1,5 +1,6 @@
+
 import 'dart:convert';
-import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
@@ -9,37 +10,15 @@ class HighStudyApiService {
 
   static const _storage = FlutterSecureStorage();
   static const _sessionCookieKey = 'highstudy.session_cookie';
-  static const _apiUrlStorageKey = 'highstudy.api_url';
-  static const _defaultBaseUrl = String.fromEnvironment(
-    'HIGHSTUDY_API_URL',
-    defaultValue: 'https://study1-yav7.onrender.com/api',
-  );
-  static String baseUrl = _defaultBaseUrl;
+
+  // Fixed production API URL.
+  static const String baseUrl =
+      'https://study1-yav7.onrender.com/api';
 
   static Future<void> initialize() async {
-    final savedUrl = await _storage.read(key: _apiUrlStorageKey);
-    if (savedUrl != null && savedUrl.isNotEmpty) {
-      baseUrl = savedUrl;
-    }
-  }
-
-  static Future<void> setBaseUrl(String url) async {
-    final trimmed = url.trim().replaceFirst(RegExp(r'/+$'), '');
-    final parsed = Uri.tryParse(trimmed);
-    if (parsed == null ||
-        !['http', 'https'].contains(parsed.scheme) ||
-        parsed.host.isEmpty ||
-        parsed.hasQuery ||
-        parsed.hasFragment) {
-      throw const HighStudyApiException(
-        'Enter a valid server URL, such as http://192.168.1.20:3000/api.',
-      );
-    }
-    final path = parsed.path.endsWith('/api')
-        ? parsed.path
-        : '${parsed.path}/api';
-    baseUrl = parsed.replace(path: path).toString();
-    await _storage.write(key: _apiUrlStorageKey, value: baseUrl);
+    // Production API is fixed. No manual configuration required.
+    // Remove any previously saved custom API URL.
+    await _storage.delete(key: 'highstudy.api_url');
   }
 
   static Future<Map<String, dynamic>> login(
@@ -131,20 +110,20 @@ class HighStudyApiService {
   }
 
   static Future<Map<String, dynamic>> uploadMaterialFile(
-    String filePath,
+    Stream<List<int>> fileBytes,
+    int fileSize,
     String fileName,
   ) async {
-    final file = File(filePath);
     final request = http.StreamedRequest('POST', _uri('/materials/upload'))
       ..headers.addAll(await _headers())
       ..headers['Content-Type'] = 'application/octet-stream'
       ..headers['X-File-Name'] = Uri.encodeComponent(fileName)
-      ..contentLength = await file.length();
+      ..contentLength = fileSize;
 
     final client = http.Client();
     try {
       final responseFuture = client.send(request);
-      await request.sink.addStream(file.openRead());
+      await request.sink.addStream(fileBytes);
       await request.sink.close();
       final response = await http.Response.fromStream(await responseFuture);
       return _asMap(
@@ -156,6 +135,66 @@ class HighStudyApiService {
     }
   }
 
+  static Future<Map<String, dynamic>> uploadSharedFile(
+    Stream<List<int>> fileBytes,
+    int fileSize,
+    String fileName, {
+    String? folderId,
+    String? mimeType,
+  }) async {
+    final request = http.StreamedRequest('POST', _uri('/files/upload'))
+      ..headers.addAll(await _headers())
+      ..headers['Content-Type'] = 'application/octet-stream'
+      ..headers['X-File-Mime-Type'] = mimeType ?? 'application/octet-stream'
+      ..headers['X-File-Name'] = Uri.encodeComponent(fileName)
+      ..contentLength = fileSize;
+    if (folderId != null && folderId.isNotEmpty) {
+      request.headers['X-Folder-Id'] = folderId;
+    }
+
+    final client = http.Client();
+    try {
+      final responseFuture = client.send(request);
+      await request.sink.addStream(fileBytes);
+      await request.sink.close();
+      final response = await http.Response.fromStream(await responseFuture);
+      return _asMap(
+        _decodeResponse(response),
+        'The server returned invalid file upload data.',
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  static Future<Map<String, dynamic>> getSharedFileDownloadInfo(
+    String fileId,
+  ) async {
+    final response = await http.get(
+      _uri('/files/${Uri.encodeComponent(fileId)}/download'),
+      headers: await _headers(),
+    );
+    return _asMap(
+      _decodeResponse(response),
+      'The server returned invalid file download data.',
+    );
+  }
+
+  static Future<Uint8List> downloadMaterialFile(String filename) async {
+    final response = await http.get(
+      _uri('/materials/download/${Uri.encodeComponent(filename)}'),
+      headers: await _headers(),
+    );
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      _decodeResponse(response);
+      throw const HighStudyApiException(
+        'The material download failed.',
+      );
+    }
+
+    return response.bodyBytes;
+  }
   static String resolveUrl(String path) {
     final parsed = Uri.parse(path);
     if (parsed.hasScheme) return path;

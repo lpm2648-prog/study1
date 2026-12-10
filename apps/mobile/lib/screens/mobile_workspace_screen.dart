@@ -1,12 +1,14 @@
 import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
 import '../services/fee_pdf_service.dart';
+import '../services/question_pdf_service.dart';
 import '../widgets/learning_space_components.dart';
+import 'file_manager_screen.dart';
 
 class MobileWorkspaceScreen extends StatefulWidget {
   const MobileWorkspaceScreen({
@@ -30,9 +32,12 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     'courses': 'courses',
     'batches': 'batches',
     'students': 'students',
+    'deletedStudents': 'admin/deleted-students',
     'teachers': 'teachers',
     'attendance': 'attendance',
-    'materials': 'materials',
+    'materials': 'materials/shared',
+    'sharedFiles': 'files',
+    'sharedFolders': 'files/folders',
     'assignments': 'assignments',
     'submissions': 'submissions',
     'exams': 'exams',
@@ -84,10 +89,11 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
   }
 
   bool _canDeleteRecord(String key) {
-    if ((_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN') &&
+    if (['SUPER_ADMIN', 'INSTITUTE_ADMIN'].contains(_role) &&
         ['branches', 'students', 'teachers'].contains(key)) {
       return true;
     }
+    if (_role == 'BRANCH_ADMIN' && key == 'students') return true;
     return _role == 'TEACHER' && key == 'materials';
   }
 
@@ -100,8 +106,16 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('Delete ${_sectionName(key).toLowerCase()}?'),
-        content: Text('Delete "${_recordTitle(key, record)}" permanently?'),
+        title: Text(
+          key == 'students'
+              ? 'Move student to Deleted Students?'
+              : 'Delete ${_sectionName(key).toLowerCase()}?',
+        ),
+        content: Text(
+          key == 'students'
+              ? 'Move "${_recordTitle(key, record)}" out of the active student list? You can restore this student later.'
+              : 'Delete "${_recordTitle(key, record)}" permanently?',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -112,7 +126,9 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
               backgroundColor: Theme.of(context).colorScheme.error,
             ),
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Delete'),
+            child: Text(
+              key == 'students' ? 'Move to Deleted Students' : 'Delete',
+            ),
           ),
         ],
       ),
@@ -120,19 +136,113 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     if (confirmed != true) return;
 
     final endpoint = switch (key) {
-      'branches' => 'branches/$id',
-      'students' => 'admin/students/$id',
-      'teachers' => 'admin/teachers/$id',
-      'materials' => 'materials/$id',
+      'branches' => 'branches/${Uri.encodeComponent(id)}',
+      'students' => 'admin/students/${Uri.encodeComponent(id)}',
+      'teachers' => 'admin/teachers/${Uri.encodeComponent(id)}',
+      'materials' => 'materials/shared/${Uri.encodeComponent(id)}',
       _ => null,
     };
     if (endpoint == null) return;
     try {
       await HighStudyApiService.delete(endpoint);
       await _refresh();
-      _showMessage('Record deleted.');
+
+      if (!mounted) return;
+
+      if (key == 'students') {
+        final refreshError = _loadErrors['students'];
+
+        if (refreshError != null) {
+          _showMessage(
+            'Student archive request completed, but the active student list could not be refreshed: $refreshError',
+          );
+          return;
+        }
+
+        final stillActive = (_data['students'] ?? []).any(
+          (student) => student['id'] == id,
+        );
+
+        if (stillActive) {
+          _showMessage(
+            'The student is still appearing in the active list. Please check the archive operation and refresh again.',
+          );
+          return;
+        }
+      }
+
+      _showMessage(
+        key == 'students'
+            ? 'Student moved to Deleted Students.'
+            : 'Record deleted.',
+      );
     } catch (error) {
       _showMessage('Could not delete the record: $error');
+    }
+  }
+
+  Future<void> _restoreStudent(Map<String, dynamic> student) async {
+    final id = student['id'];
+    if (id is! String || id.isEmpty) {
+      _showMessage(
+        'This student cannot be restored because the record has no ID.',
+      );
+      return;
+    }
+    try {
+      await HighStudyApiService.patch(
+        'admin/students/${Uri.encodeComponent(id)}/restore',
+        {},
+      );
+      await _refresh();
+      _showMessage('Student restored to the active student list.');
+    } catch (error) {
+      _showMessage('Could not restore the student: $error');
+    }
+  }
+
+  Future<void> _permanentlyDeleteStudent(Map<String, dynamic> student) async {
+    final id = student['id'];
+    if (id is! String || id.isEmpty) {
+      _showMessage(
+        'This student cannot be removed because the record has no ID.',
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Permanently remove student access?'),
+        content: Text(
+          'Permanently remove the app account and student profile for '
+          '"${_recordTitle('deletedStudents', student)}"? '
+          'This cannot be undone. Historical fee, attendance, and exam records will be retained.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Permanently remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      await HighStudyApiService.delete(
+        'admin/students/${Uri.encodeComponent(id)}/permanent',
+      );
+      await _refresh();
+      _showMessage('Student app account and profile permanently removed.');
+    } catch (error) {
+      _showMessage('Could not permanently remove the student: $error');
     }
   }
 
@@ -242,11 +352,24 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         'courses',
         'batches',
         'students',
+        'deletedStudents',
         'teachers',
         'fees',
         'announcements',
         'audit',
       },
+      'INSTITUTE_ADMIN' => {
+        'branches',
+        'courses',
+        'batches',
+        'students',
+        'deletedStudents',
+        'teachers',
+        'fees',
+        'announcements',
+        'audit',
+      },
+      'BRANCH_ADMIN' => _dataPaths.keys.toSet(),
       'TEACHER' => {
         'batches',
         'students',
@@ -263,6 +386,8 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         'batches',
         'students',
         'materials',
+        'sharedFiles',
+        'sharedFolders',
         'assignments',
         'exams',
         'attempts',
@@ -292,11 +417,30 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
       endpoints.entries.map((entry) async {
         try {
           final response = await HighStudyApiService.get(entry.value);
+
+          if (entry.key == 'materials') {
+            if (response is! Map) {
+              throw const HighStudyApiException(
+                'The server returned an invalid materials response.',
+              );
+            }
+
+            final materials = response['materials'];
+            if (materials is! List) {
+              throw const HighStudyApiException(
+                'The server returned an invalid materials list.',
+              );
+            }
+
+            return MapEntry<String, Object>(entry.key, materials);
+          }
+
           if (response is! List) {
             throw const HighStudyApiException(
               'The server returned an invalid list.',
             );
           }
+
           return MapEntry<String, Object>(entry.key, response);
         } catch (error) {
           return MapEntry<String, Object>(entry.key, error);
@@ -497,6 +641,12 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
   }
 
   Widget _buildTab(_WorkspaceTab tab) {
+    if (tab.id == 'files') {
+      return FileManagerScreen(
+        role: _role,
+        userId: _user['id'] as String? ?? '',
+      );
+    }
     if (tab.id == 'overview') return _buildOverview();
     if (tab.id == 'ai') return _buildAiTutorTab();
     if (tab.id == 'profile') return _buildProfileTab();
@@ -504,6 +654,7 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
 
     final dataKeys = switch (tab.id) {
       'live' => const ['timetable'],
+      'materials' when _role == 'STUDENT' => const ['materials', 'sharedFiles'],
       'mylearning' => const ['materials'],
       'assignments' when _role == 'TEACHER' => const [
         'assignments',
@@ -1115,8 +1266,15 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
               'materials',
               (_data['materials'] ?? []).take(2).toList(),
             ),
+            _sectionTitle('Files shared by your teachers'),
+            ..._recordCards(
+              'sharedFiles',
+              (_data['sharedFiles'] ?? []).take(2).toList(),
+            ),
             if ((_data['materials'] ?? []).isEmpty &&
-                !_loadErrors.containsKey('materials'))
+                (_data['sharedFiles'] ?? []).isEmpty &&
+                !_loadErrors.containsKey('materials') &&
+                !_loadErrors.containsKey('sharedFiles'))
               _emptyState(
                 'No study resources yet',
                 'Your teacher’s notes and lessons will appear here.',
@@ -1527,6 +1685,29 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
   }
 
   List<Widget> _feeStatementActions() {
+    if (_role == 'SUPER_ADMIN' || _role == 'INSTITUTE_ADMIN') {
+      final students = _visibleRecords('students');
+      if (students.isEmpty) return [];
+      return [
+        _sectionTitle('Student fee statements'),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final student in students)
+              OutlinedButton.icon(
+                onPressed: () => _generateFeeStatementPdf(student),
+                icon: const Icon(Icons.picture_as_pdf_outlined),
+                label: Text(
+                  'Fee PDF · ${student['fullName'] as String? ?? 'Student'}',
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+      ];
+    }
+
     if (_role == 'STUDENT') {
       final profile = _activeProfile();
       final student = {
@@ -1633,6 +1814,12 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
       if (key == 'attendance') {
         final studentId = profile['id'];
         return records.where((item) => item['studentId'] == studentId).toList();
+      }
+      if (key == 'timetable') {
+        final batchId = profile['batchId'];
+        if (batchId is String && batchId.isNotEmpty) {
+          return records.where((item) => item['batchId'] == batchId).toList();
+        }
       }
       if (key == 'fees') {
         return records
@@ -1872,6 +2059,31 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                     ),
                   ),
                 ),
+            if (key == 'deletedStudents' &&
+                [
+                  'SUPER_ADMIN',
+                  'INSTITUTE_ADMIN',
+                  'BRANCH_ADMIN',
+                ].contains(_role))
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  TextButton.icon(
+                    onPressed: () => _restoreStudent(record),
+                    icon: const Icon(Icons.restore_rounded),
+                    label: const Text('Restore'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => _permanentlyDeleteStudent(record),
+                    icon: const Icon(Icons.delete_forever_outlined),
+                    label: const Text('Permanently delete'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
+              ),
             if (_canDeleteRecord(key))
               Align(
                 alignment: Alignment.centerLeft,
@@ -1972,6 +2184,18 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                     onPressed: () => _openLink(record['fileUrl'] as String),
                     icon: const Icon(Icons.open_in_new),
                     label: const Text('Open material'),
+                  ),
+                ),
+              ),
+            if (key == 'sharedFiles' && record['id'] is String)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: OutlinedButton.icon(
+                    onPressed: () => _openSharedFile(record['id'] as String),
+                    icon: const Icon(Icons.download_outlined),
+                    label: const Text('Open shared file'),
                   ),
                 ),
               ),
@@ -2287,9 +2511,13 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
       case 'ai':
         await _openAiTutor();
       case 'live':
-        _showMessage(
-          'Open a class from the timetable to view its class details.',
-        );
+        if (_role == 'TEACHER') {
+          await _createLiveClass();
+        } else {
+          _showMessage(
+            'Open a scheduled class and use Join live class to enter Google Meet.',
+          );
+        }
     }
   }
 
@@ -2333,118 +2561,70 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
 
   Future<void> _createExam() async {
     final batches = _visibleRecords('batches');
-    await _showForm(
-      'Create online assessment',
-      [
-        const _FormField('title', 'Exam title'),
-        _FormField(
-          'batchId',
-          'Assign to batch',
-          options: [
-            for (final batch in batches)
-              if (batch['id'] is String)
-                _FormOption(
-                  batch['id'] as String,
-                  [
-                    batch['name']?.toString() ?? 'Batch',
-                    if (batch['courseName'] is String)
-                      batch['courseName'] as String,
-                  ].join(' · '),
-                ),
-          ],
-          emptyOptionsHint: 'Create a batch before publishing an assessment.',
-          emptyOptionsError: 'No batches available',
-        ),
-        const _FormField('totalMarks', 'Total marks', number: true),
-        const _FormField('passingMarks', 'Passing marks', number: true),
-        const _FormField('durationMinutes', 'Duration (minutes)', number: true),
-        const _FormField(
-          'negativeMarks',
-          'Negative marks per wrong answer',
-          initial: '0',
-          number: true,
-        ),
-        const _FormField('subjectName', 'Question subject'),
-        const _FormField('questionText', 'Question'),
-        const _FormField('optionA', 'Option A'),
-        const _FormField('optionB', 'Option B'),
-        const _FormField('optionC', 'Option C'),
-        const _FormField('optionD', 'Option D'),
-        const _FormField('correctOption', 'Correct option (A, B, C or D)'),
-        const _FormField('explanation', 'Answer explanation', required: false),
-      ],
-      (values) {
-        final batchId = values.remove('batchId');
-        final batch = batches
-            .where((item) => item['id'] == batchId)
-            .firstOrNull;
-        if (batch == null) {
-          throw const HighStudyApiException(
-            'Choose a batch before publishing this assessment.',
-          );
-        }
-        final courseName = batch['courseName']?.toString();
-        final totalMarks = values['totalMarks'] as num? ?? 20;
-        final passingMarks = values['passingMarks'] as num? ?? 8;
-        final durationMinutes = values['durationMinutes'] as num? ?? 45;
-        final negativeMarks = values.remove('negativeMarks') as num? ?? 0;
-        if (totalMarks <= 0) {
-          throw const HighStudyApiException(
-            'Total marks must be greater than zero.',
-          );
-        }
-        if (passingMarks < 0 || passingMarks > totalMarks) {
-          throw const HighStudyApiException(
-            'Passing marks must be between zero and total marks.',
-          );
-        }
-        if (durationMinutes <= 0) {
-          throw const HighStudyApiException(
-            'Duration must be greater than zero minutes.',
-          );
-        }
-        if (negativeMarks < 0) {
-          throw const HighStudyApiException(
-            'Negative marks cannot be less than zero.',
-          );
-        }
-        final correctOption = (values.remove('correctOption') as String? ?? 'A')
-            .trim()
-            .toUpperCase();
-        final subjectName = values.remove('subjectName') ?? 'Physics';
-        final questionText = values.remove('questionText') ?? '';
-        final explanation = values.remove('explanation') ?? '';
-        final options = ['A', 'B', 'C', 'D']
-            .map(
-              (letter) => {
-                'id': letter,
-                'optionText': values.remove('option$letter') ?? '',
-                'isCorrect': letter == correctOption,
-              },
-            )
-            .toList();
-        if (!['A', 'B', 'C', 'D'].contains(correctOption)) {
-          throw const HighStudyApiException(
-            'Correct option must be A, B, C or D.',
-          );
-        }
-        return HighStudyApiService.post('exams', {
-          ...values,
-          'courseName': courseName ?? 'NEET Masterclass',
-          'batchNames': [batch['name']],
-          'questions': [
-            {
-              'subjectName': subjectName,
-              'questionText': questionText,
-              'options': options,
-              'explanation': explanation,
-              'marks': totalMarks,
-              'negativeMarks': negativeMarks,
-            },
-          ],
-        });
-      },
+    if (batches.isEmpty) {
+      _showMessage('Create a batch before publishing an assessment.');
+      return;
+    }
+
+    final draft = await showModalBottomSheet<_ExamCreationDraft>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (context) => _ExamCreationSheet(batches: batches),
     );
+    if (draft == null) return;
+
+    final batch = batches
+        .where((item) => item['id'] == draft.batchId)
+        .firstOrNull;
+    if (batch == null) {
+      _showMessage('Choose an available batch before publishing.');
+      return;
+    }
+    final totalMarks = draft.marksPerQuestion * draft.questions.length;
+    if (draft.passingMarks < 0 || draft.passingMarks > totalMarks) {
+      _showMessage('Passing marks must be between zero and $totalMarks.');
+      return;
+    }
+
+    try {
+      await HighStudyApiService.post('exams', {
+        'title': draft.title,
+        'courseName': batch['courseName'] ?? 'Course',
+        'batchNames': [batch['name']],
+        'totalQuestions': draft.questions.length,
+        'totalMarks': totalMarks,
+        'passingMarks': draft.passingMarks,
+        'durationMinutes': draft.durationMinutes,
+        'type': 'MOCK_TEST',
+        'questions': [
+          for (var index = 0; index < draft.questions.length; index++)
+            {
+              'id': 'question-${DateTime.now().microsecondsSinceEpoch}-$index',
+              'subjectName': batch['courseName'] ?? 'General',
+              'questionText': draft.questions[index].questionText,
+              'options': [
+                for (var optionIndex = 0; optionIndex < 4; optionIndex++)
+                  {
+                    'id': String.fromCharCode(65 + optionIndex),
+                    'optionText': draft.questions[index].options[optionIndex],
+                    'isCorrect':
+                        optionIndex ==
+                        draft.questions[index].correctOptionIndex,
+                  },
+              ],
+              'explanation': '',
+              'marks': draft.marksPerQuestion,
+              'negativeMarks': draft.negativeMarks,
+            },
+        ],
+      });
+      await _refresh();
+      _showMessage('Online assessment published.');
+    } catch (error) {
+      _showMessage('Could not publish the assessment: $error');
+    }
   }
 
   Future<dynamic> _createStudentAccounts(Map<String, dynamic> values) async {
@@ -2737,25 +2917,187 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     );
   }
 
+  Future<void> _createLiveClass() async {
+    final batches = _visibleRecords('batches');
+    if (batches.isEmpty) {
+      _showMessage('Create or assign a batch before scheduling a live class.');
+      return;
+    }
+    await _showForm(
+      'Schedule Google Meet live class',
+      [
+        const _FormField('subjectName', 'Class title / subject'),
+        _FormField(
+          'batchId',
+          'Assign to batch',
+          options: [
+            for (final batch in batches)
+              if (batch['id'] is String)
+                _FormOption(
+                  batch['id'] as String,
+                  batch['name']?.toString() ?? 'Batch',
+                ),
+          ],
+          emptyOptionsHint: 'Assign a batch before scheduling a class.',
+          emptyOptionsError: 'No batches available',
+        ),
+        _FormField(
+          'dayOfWeek',
+          'Class date (YYYY-MM-DD)',
+          initial: DateTime.now().toIso8601String().substring(0, 10),
+        ),
+        const _FormField('startTime', 'Start time'),
+        const _FormField('endTime', 'End time'),
+        const _FormField(
+          'liveClassUrl',
+          'Google Meet link (https://meet.google.com/...)',
+        ),
+      ],
+      (values) {
+        final batchId = values.remove('batchId') as String?;
+        final batch = batches
+            .where((item) => item['id'] == batchId)
+            .firstOrNull;
+        if (batch == null) {
+          throw const HighStudyApiException('Choose an available batch.');
+        }
+        final meetUri = Uri.tryParse(values.remove('liveClassUrl') as String);
+        if (meetUri == null ||
+            meetUri.scheme != 'https' ||
+            meetUri.host.toLowerCase() != 'meet.google.com') {
+          throw const HighStudyApiException(
+            'Enter a valid Google Meet link beginning with https://meet.google.com/.',
+          );
+        }
+        return HighStudyApiService.post('timetable', {
+          ...values,
+          'batchId': batchId,
+          'teacherName': _user['name'] ?? 'Teacher',
+          'liveClassUrl': meetUri.toString(),
+          'batchName': batch['name'],
+        });
+      },
+    );
+  }
+
   Future<void> _uploadMaterial() async {
+    if (_role != 'TEACHER') {
+      _showMessage('Only teacher accounts can upload study materials.');
+      return;
+    }
+
+    final assignedBatches = (_activeProfile()['assignedBatches'] as List? ?? [])
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList();
+
+    if (assignedBatches.isEmpty) {
+      _showMessage(
+        'No batches are assigned to your teacher account. '
+        'Please ask an administrator to assign your batches and subjects.',
+      );
+      return;
+    }
+
+    final visibleBatches = _visibleRecords('batches');
+    final batchById = <String, Map<String, dynamic>>{
+      for (final batch in visibleBatches)
+        if ((batch['id']?.toString() ?? '').isNotEmpty)
+          batch['id'].toString(): batch,
+    };
+
+    final subjectsResponse = await HighStudyApiService.get('subjects');
+
+    if (!mounted) return;
+    if (subjectsResponse is! List) {
+      _showMessage('Could not load subjects. Please refresh and try again.');
+      return;
+    }
+
+    final subjects = subjectsResponse
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList();
+
+    final subjectByName = <String, Map<String, dynamic>>{
+      for (final subject in subjects)
+        if ((subject['name']?.toString().trim() ?? '').isNotEmpty)
+          subject['name'].toString().trim().toLowerCase(): subject,
+    };
+
+    final assignmentPairs = <Map<String, dynamic>>[];
+
+    for (final assignment in assignedBatches) {
+      final batchId = assignment['batchId']?.toString() ?? '';
+      final subjectName = assignment['subjectName']?.toString().trim() ?? '';
+
+      if (batchId.isEmpty || subjectName.isEmpty) continue;
+
+      final batch = batchById[batchId];
+      final subject = subjectByName[subjectName.toLowerCase()];
+
+      if (batch == null || subject == null) continue;
+
+      final subjectId = subject['id']?.toString() ?? '';
+      if (subjectId.isEmpty) continue;
+
+      assignmentPairs.add({
+        'batchId': batchId,
+        'batchName':
+            batch['name']?.toString() ??
+            assignment['batchName']?.toString() ??
+            'Batch',
+        'subjectId': subjectId,
+        'subjectName': subject['name']?.toString() ?? subjectName,
+      });
+    }
+
+    if (assignmentPairs.isEmpty) {
+      _showMessage(
+        'No valid batch and subject assignments were found. '
+        'Please ask an administrator to verify your teacher assignments.',
+      );
+      return;
+    }
+
+    final pairOptions = <_FormOption>[
+      for (var index = 0; index < assignmentPairs.length; index++)
+        _FormOption(
+          index.toString(),
+          '${assignmentPairs[index]['batchName']} — '
+          '${assignmentPairs[index]['subjectName']}',
+        ),
+    ];
+
     final values = await showModalBottomSheet<Map<String, String>>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (context) => const _RecordFormSheet(
+      builder: (context) => _RecordFormSheet(
         title: 'Publish study material',
         fields: [
-          _FormField('title', 'Title'),
-          _FormField('subjectName', 'Subject'),
-          _FormField('chapterName', 'Chapter', required: false),
+          const _FormField('title', 'Title'),
           _FormField(
-            'type',
-            'Type (PDF_NOTE, VIDEO_LECTURE, etc.)',
-            required: false,
-            initial: 'PDF_NOTE',
+            'batchSubject',
+            'Assigned batch and subject',
+            options: pairOptions,
+            emptyOptionsHint: 'No valid assignments available.',
           ),
-          _FormField('description', 'Description', required: false),
-          _FormField(
+          const _FormField('chapterName', 'Chapter', required: false),
+          const _FormField(
+            'type',
+            'Material type',
+            initial: 'PDF_NOTE',
+            options: [
+              _FormOption('PDF_NOTE', 'PDF Notes'),
+              _FormOption('VIDEO_LECTURE', 'Video Lecture'),
+              _FormOption('FORMULA_SHEET', 'Formula Sheet'),
+              _FormOption('PRACTICE_SET', 'Practice Set'),
+              _FormOption('RECORDED_CLASS', 'Recorded Class'),
+            ],
+          ),
+          const _FormField('description', 'Description', required: false),
+          const _FormField(
             'durationMinutes',
             'Duration in minutes',
             number: true,
@@ -2764,70 +3106,123 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         ],
       ),
     );
+
     if (values == null) return;
 
-    final file = await FilePicker.pickFile(
-      type: FileType.custom,
-      allowedExtensions: const [
-        'pdf',
-        'mp4',
-        'mov',
-        'm4v',
-        'png',
-        'jpg',
-        'jpeg',
-      ],
-    );
-    if (file == null) return;
-    final path = file.path;
-    if (path == null) {
-      _showMessage('Could not access the selected file on this device.');
+    final pairIndex = int.tryParse(values['batchSubject'] ?? '');
+    if (pairIndex == null ||
+        pairIndex < 0 ||
+        pairIndex >= assignmentPairs.length) {
+      _showMessage('Select a valid assigned batch and subject.');
       return;
     }
 
-    final payload = <String, dynamic>{};
-    for (final field in const [
-      _FormField(
-        'durationMinutes',
-        'Duration in minutes',
-        number: true,
-        required: false,
-      ),
-    ]) {
-      final value = values[field.key]?.trim() ?? '';
-      if (value.isNotEmpty) {
-        final number = num.tryParse(value);
-        if (number == null) {
-          _showMessage('${field.label} must be a number.');
-          return;
-        }
-        payload[field.key] = number;
+    final selectedPair = assignmentPairs[pairIndex];
+    final title = values['title']?.trim() ?? '';
+    final chapterName = values['chapterName']?.trim() ?? '';
+    final description = values['description']?.trim() ?? '';
+    final materialType = values['type']?.trim().toUpperCase() ?? 'PDF_NOTE';
+    final durationText = values['durationMinutes']?.trim() ?? '';
+
+    if (title.isEmpty) {
+      _showMessage('A material title is required.');
+      return;
+    }
+
+    num? durationMinutes;
+    if (durationText.isNotEmpty) {
+      durationMinutes = num.tryParse(durationText);
+      if (durationMinutes == null ||
+          !durationMinutes.isFinite ||
+          durationMinutes < 0) {
+        _showMessage('Duration must be a valid non-negative number.');
+        return;
       }
     }
-    for (final field in const [
-      _FormField('title', 'Title'),
-      _FormField('subjectName', 'Subject'),
-      _FormField('chapterName', 'Chapter', required: false),
-      _FormField('type', 'Type', required: false),
-      _FormField('description', 'Description', required: false),
-    ]) {
-      final value = values[field.key]?.trim() ?? '';
-      if (value.isNotEmpty) payload[field.key] = value;
+
+    final allowedExtensions =
+        materialType == 'VIDEO_LECTURE' || materialType == 'RECORDED_CLASS'
+        ? const ['mp4', 'mov', 'm4v', 'webm', 'mp3', 'm4a', 'wav']
+        : const [
+            'pdf',
+            'doc',
+            'docx',
+            'ppt',
+            'pptx',
+            'txt',
+            'csv',
+            'png',
+            'jpg',
+            'jpeg',
+          ];
+
+    PlatformFile? file;
+
+    try {
+      file = await FilePicker.pickFile(
+        dialogTitle: 'Choose study material to upload',
+        type: FileType.custom,
+        allowedExtensions: allowedExtensions,
+      );
+    } catch (error) {
+      _showMessage('Could not open the file picker: $error');
+      return;
+    }
+
+    if (file == null) return;
+
+    late final int fileSize;
+
+    try {
+      fileSize = await file.length();
+    } catch (error) {
+      _showMessage('Could not read the selected file: $error');
+      return;
+    }
+
+    if (fileSize > 2 * 1024 * 1024 * 1024) {
+      _showMessage('Study material files must be 2 GB or smaller.');
+      return;
+    }
+
+    final extension = file.name.contains('.')
+        ? file.name.split('.').last.toLowerCase()
+        : '';
+
+    if (!allowedExtensions.contains(extension)) {
+      _showMessage('Choose a supported file type for this material.');
+      return;
     }
 
     try {
       final uploaded = await HighStudyApiService.uploadMaterialFile(
-        path,
+        file.readAsByteStream(),
+        fileSize,
         file.name,
       );
-      await HighStudyApiService.post('materials', {
-        ...payload,
+
+      final record = <String, dynamic>{
+        'id': 'material-${DateTime.now().microsecondsSinceEpoch}',
+        'title': title,
+        'description': description,
+        'subjectId': selectedPair['subjectId'],
+        'subjectName': selectedPair['subjectName'],
+        'chapterId': '',
+        'chapterName': chapterName,
+        'batchIds': [selectedPair['batchId']],
+        'type': materialType,
         'fileUrl': uploaded['fileUrl'],
         'fileSizeBytes': uploaded['fileSizeBytes'],
-        'uploaderTeacherName': _user['name'],
-      });
+        'uploaderTeacherName': _user['name']?.toString() ?? '',
+        'uploadedAt': DateTime.now().toUtc().toIso8601String(),
+        'downloadCount': 0,
+        if (durationMinutes != null) 'durationMinutes': durationMinutes,
+      };
+
+      await HighStudyApiService.postJson('materials/shared', [record]);
+
       await _refresh();
-      _showMessage('Study material uploaded.');
+      _showMessage('Study material uploaded successfully.');
     } catch (error) {
       _showMessage('Could not upload the study material: $error');
     }
@@ -2839,11 +3234,25 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
       _showMessage('This link is invalid.');
       return;
     }
+
     try {
       final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
       if (!opened) _showMessage('No app could open this link.');
     } catch (error) {
       _showMessage('Could not open this link: $error');
+    }
+  }
+
+  Future<void> _openSharedFile(String fileId) async {
+    try {
+      final response = await HighStudyApiService.getSharedFileDownloadInfo(fileId);
+      final url = response['url'];
+      if (url is! String || url.isEmpty) {
+        throw const HighStudyApiException('The server returned an invalid file link.');
+      }
+      await _openLink(url);
+    } catch (error) {
+      _showMessage('Could not open this shared file: $error');
     }
   }
 
@@ -3201,7 +3610,8 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
 
   String? _actionLabel(String tabId) {
     if (tabId == 'attendance') return 'Mark';
-    if (tabId == 'materials' && _role == 'TEACHER') return 'Upload';
+    if (tabId == 'materials' && _role == 'TEACHER') return 'Upload material';
+    if (tabId == 'live' && _role == 'TEACHER') return 'Schedule class';
     if (tabId == 'qna' && _role == 'STUDENT') return 'Ask';
     if (tabId == 'ai' && _role == 'STUDENT') return 'Ask AI';
     if (tabId == 'fees' || tabId == 'finance') {
@@ -3245,10 +3655,11 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
 
   String _recordTitle(String key, Map<String, dynamic> record) {
     final fields = switch (key) {
+      'sharedFiles' => ['originalFileName'],
       'branches' => ['name'],
       'courses' => ['name'],
       'batches' => ['name', 'batchName'],
-      'students' => ['fullName', 'studentName'],
+      'students' || 'deletedStudents' => ['fullName', 'studentName'],
       'teachers' => ['fullName', 'name'],
       'attendance' => ['studentName', 'date'],
       'materials' => ['title'],
@@ -3271,11 +3682,36 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
   }
 
   String _recordSubtitle(String key, Map<String, dynamic> record) {
+    if (key == 'sharedFiles') {
+      final bytes = _number(record['fileSizeBytes']);
+      final size = bytes >= 1024 * 1024
+          ? '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+          : '${(bytes / 1024).toStringAsFixed(0)} KB';
+      final mimeType = record['mimeType']?.toString();
+      final foldersById = {
+        for (final folder in _data['sharedFolders'] ?? [])
+          if (folder['id'] is String) folder['id'] as String: folder,
+      };
+      final folderPath = <String>[];
+      final seenFolders = <String>{};
+      var folderId = record['folderId'];
+      while (folderId is String && seenFolders.add(folderId)) {
+        final folder = foldersById[folderId];
+        if (folder == null) break;
+        folderPath.insert(0, folder['name']?.toString() ?? 'Folder');
+        folderId = folder['parentFolderId'];
+      }
+      return [
+        folderPath.isEmpty ? 'Shared resources' : folderPath.join(' / '),
+        if (mimeType != null && mimeType.isNotEmpty) mimeType,
+        size,
+      ].join(' • ');
+    }
     final fields = switch (key) {
       'branches' => ['city', 'code', 'totalStudents'],
       'courses' => ['targetExam', 'durationMonths'],
       'batches' => ['courseName', 'timing'],
-      'students' => ['batchName', 'enrollmentNumber'],
+      'students' || 'deletedStudents' => ['batchName', 'enrollmentNumber'],
       'teachers' => ['specialization', 'branchName'],
       'attendance' => ['status', 'batchName'],
       'materials' => ['subjectName', 'type'],
@@ -3301,10 +3737,10 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     'branches' => Icons.apartment_outlined,
     'courses' => Icons.menu_book_outlined,
     'batches' => Icons.groups_outlined,
-    'students' => Icons.school_outlined,
+    'students' || 'deletedStudents' => Icons.school_outlined,
     'teachers' => Icons.co_present_outlined,
     'attendance' => Icons.event_available_outlined,
-    'materials' => Icons.folder_open_outlined,
+    'materials' || 'sharedFiles' => Icons.folder_open_outlined,
     'assignments' || 'submissions' => Icons.assignment_outlined,
     'exams' || 'attempts' => Icons.quiz_outlined,
     'fees' => Icons.payments_outlined,
@@ -3320,9 +3756,11 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     'courses' => 'Courses & curriculum',
     'batches' => 'Batches',
     'students' => 'Students',
+    'deletedStudents' => 'Deleted Students',
     'teachers' => 'Teachers',
     'attendance' => 'Attendance',
     'materials' => 'Study materials',
+    'sharedFiles' => 'Files shared by your teachers',
     'assignments' => 'Assignments',
     'submissions' => 'Submissions',
     'exams' => 'Examinations',
@@ -3373,9 +3811,15 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('courses', 'Courses', Icons.menu_book_outlined),
         _WorkspaceTab('batches', 'Batches', Icons.calendar_month_outlined),
         _WorkspaceTab('students', 'Students', Icons.school_outlined),
+        _WorkspaceTab(
+          'deletedStudents',
+          'Deleted Students',
+          Icons.delete_sweep_outlined,
+        ),
         _WorkspaceTab('teachers', 'Teachers', Icons.co_present_outlined),
         _WorkspaceTab('finance', 'Finance', Icons.payments_outlined),
         _WorkspaceTab('audit', 'Audit logs', Icons.receipt_long_outlined),
+        _WorkspaceTab('files', 'File Manager', Icons.folder_copy_outlined),
         _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'INSTITUTE_ADMIN':
@@ -3385,9 +3829,15 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('courses', 'Courses', Icons.menu_book_outlined),
         _WorkspaceTab('batches', 'Batches', Icons.calendar_month_outlined),
         _WorkspaceTab('students', 'Students', Icons.school_outlined),
+        _WorkspaceTab(
+          'deletedStudents',
+          'Deleted Students',
+          Icons.delete_sweep_outlined,
+        ),
         _WorkspaceTab('teachers', 'Teachers', Icons.co_present_outlined),
         _WorkspaceTab('finance', 'Finance', Icons.payments_outlined),
         _WorkspaceTab('audit', 'Audit logs', Icons.receipt_long_outlined),
+        _WorkspaceTab('files', 'File Manager', Icons.folder_copy_outlined),
         _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'BRANCH_ADMIN':
@@ -3396,11 +3846,17 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('batches', 'Batches', Icons.calendar_month_outlined),
         _WorkspaceTab('students', 'Students', Icons.school_outlined),
         _WorkspaceTab(
+          'deletedStudents',
+          'Deleted Students',
+          Icons.delete_sweep_outlined,
+        ),
+        _WorkspaceTab(
           'attendance',
           'Attendance',
           Icons.event_available_outlined,
         ),
         _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+        _WorkspaceTab('files', 'File Manager', Icons.folder_copy_outlined),
         _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'TEACHER':
@@ -3413,6 +3869,8 @@ List<_WorkspaceTab> _tabsForRole(String role) {
           Icons.event_available_outlined,
         ),
         _WorkspaceTab('materials', 'Materials', Icons.folder_open_outlined),
+        _WorkspaceTab('files', 'File Manager', Icons.folder_copy_outlined),
+        _WorkspaceTab('live', 'Live classes', Icons.video_call_outlined),
         _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),
         _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
         _WorkspaceTab('qna', 'Student Q&A', Icons.forum_outlined),
@@ -3425,7 +3883,7 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('materials', 'Materials', Icons.folder_open_outlined),
         _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
         _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),
-        _WorkspaceTab('live', 'Timetable', Icons.calendar_month_outlined),
+        _WorkspaceTab('live', 'Live classes', Icons.video_call_outlined),
         _WorkspaceTab('qna', 'Ask a teacher', Icons.forum_outlined),
         _WorkspaceTab('ai', 'AI tutor', Icons.auto_awesome_outlined),
         _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
@@ -3464,14 +3922,8 @@ List<_WorkspaceTab> _primaryTabsForRole(String role) {
       'profile',
     ],
     'BRANCH_ADMIN' => ['overview', 'students', 'attendance', 'fees', 'profile'],
-    'TEACHER' => [
-      'overview',
-      'batches',
-      'attendance',
-      'assignments',
-      'profile',
-    ],
-    'STUDENT' => ['overview', 'courses', 'materials', 'exams', 'profile'],
+    'TEACHER' => ['overview', 'files', 'materials', 'live', 'profile'],
+    'STUDENT' => ['overview', 'files', 'materials', 'exams', 'profile'],
     'PARENT' => ['overview', 'attendance', 'performance', 'fees', 'profile'],
     _ => ['overview', 'profile'],
   };
@@ -3607,6 +4059,450 @@ class _FormOption {
 
   final String value;
   final String label;
+}
+
+class _ExamCreationDraft {
+  const _ExamCreationDraft({
+    required this.title,
+    required this.batchId,
+    required this.marksPerQuestion,
+    required this.passingMarks,
+    required this.durationMinutes,
+    required this.negativeMarks,
+    required this.questions,
+  });
+
+  final String title;
+  final String batchId;
+  final num marksPerQuestion;
+  final num passingMarks;
+  final num durationMinutes;
+  final num negativeMarks;
+  final List<ImportedExamQuestion> questions;
+}
+
+class _ExamQuestionFields {
+  _ExamQuestionFields([ImportedExamQuestion? question])
+    : questionText = TextEditingController(text: question?.questionText ?? ''),
+      options = [
+        for (var index = 0; index < 4; index++)
+          TextEditingController(
+            text: question != null && index < question.options.length
+                ? question.options[index]
+                : '',
+          ),
+      ],
+      correctOptionIndex = question?.correctOptionIndex;
+
+  final TextEditingController questionText;
+  final List<TextEditingController> options;
+  int? correctOptionIndex;
+
+  ImportedExamQuestion toQuestion() => ImportedExamQuestion(
+    questionText: questionText.text.trim(),
+    options: options.map((option) => option.text.trim()).toList(),
+    correctOptionIndex: correctOptionIndex,
+  );
+
+  void dispose() {
+    questionText.dispose();
+    for (final option in options) {
+      option.dispose();
+    }
+  }
+}
+
+class _ExamCreationSheet extends StatefulWidget {
+  const _ExamCreationSheet({required this.batches});
+
+  final List<Map<String, dynamic>> batches;
+
+  @override
+  State<_ExamCreationSheet> createState() => _ExamCreationSheetState();
+}
+
+class _ExamCreationSheetState extends State<_ExamCreationSheet> {
+  final _formKey = GlobalKey<FormState>();
+  final _titleController = TextEditingController();
+  final _marksController = TextEditingController(text: '4');
+  final _passingMarksController = TextEditingController(text: '1');
+  final _durationController = TextEditingController(text: '45');
+  final _negativeMarksController = TextEditingController(text: '0');
+  final List<_ExamQuestionFields> _questions = [_ExamQuestionFields()];
+  late String? _batchId = widget.batches
+      .where((batch) => batch['id'] is String)
+      .map((batch) => batch['id'] as String)
+      .firstOrNull;
+  bool _isImporting = false;
+  String? _errorMessage;
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _marksController.dispose();
+    _passingMarksController.dispose();
+    _durationController.dispose();
+    _negativeMarksController.dispose();
+    for (final question in _questions) {
+      question.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _importQuestionsPdf() async {
+    PlatformFile? file;
+    try {
+      file = await FilePicker.pickFile(
+        dialogTitle: 'Import exam questions from PDF',
+        type: FileType.custom,
+        allowedExtensions: const ['pdf'],
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _errorMessage = 'Could not open the file picker: $error',
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    if (file == null) return;
+    final extension = file.name.split('.').last.toLowerCase();
+    if (extension != 'pdf') {
+      setState(() => _errorMessage = 'Choose a PDF file.');
+      return;
+    }
+    setState(() {
+      _isImporting = true;
+      _errorMessage = null;
+    });
+    try {
+      if (await file.length() > 20 * 1024 * 1024) {
+        throw const FormatException('PDF files must be 20 MB or smaller.');
+      }
+      final imported = await QuestionPdfService.parsePdf(
+        await file.readAsBytes(),
+      );
+      setState(() {
+        for (final question in _questions) {
+          question.dispose();
+        }
+        _questions
+          ..clear()
+          ..addAll(imported.map(_ExamQuestionFields.new));
+      });
+    } catch (error) {
+      if (mounted) setState(() => _errorMessage = error.toString());
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
+    }
+  }
+
+  void _publish() {
+    if (!_formKey.currentState!.validate()) return;
+    if (_questions.isEmpty) {
+      setState(() => _errorMessage = 'Add at least one question.');
+      return;
+    }
+    if (_questions.any((question) => question.correctOptionIndex == null)) {
+      setState(
+        () => _errorMessage = 'Choose the correct answer for each question.',
+      );
+      return;
+    }
+
+    final marks = num.parse(_marksController.text.trim());
+    final passingMarks = num.parse(_passingMarksController.text.trim());
+    final duration = num.parse(_durationController.text.trim());
+    final negativeMarks = num.parse(_negativeMarksController.text.trim());
+    if (marks <= 0 || duration <= 0 || negativeMarks < 0) {
+      setState(
+        () => _errorMessage =
+            'Marks and duration must be positive; negative marks cannot be below zero.',
+      );
+      return;
+    }
+    Navigator.pop(
+      context,
+      _ExamCreationDraft(
+        title: _titleController.text.trim(),
+        batchId: _batchId!,
+        marksPerQuestion: marks,
+        passingMarks: passingMarks,
+        durationMinutes: duration,
+        negativeMarks: negativeMarks,
+        questions: _questions.map((question) => question.toQuestion()).toList(),
+      ),
+    );
+  }
+
+  String? _requiredNumber(
+    String? value, {
+    required String label,
+    bool allowZero = false,
+  }) {
+    final number = num.tryParse(value?.trim() ?? '');
+    if (number == null) return 'Enter $label';
+    if (allowZero ? number < 0 : number <= 0) {
+      return '$label must be ${allowZero ? 'zero or greater' : 'greater than zero'}';
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: MediaQuery.sizeOf(context).height * .9,
+    child: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Create online assessment',
+                  style: Theme.of(
+                    context,
+                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: _isImporting ? null : _importQuestionsPdf,
+                icon: _isImporting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.picture_as_pdf_outlined),
+                label: Text(_isImporting ? 'Reading PDF' : 'Import PDF'),
+              ),
+            ],
+          ),
+        ),
+        if (_isImporting) const LinearProgressIndicator(),
+        Expanded(
+          child: Form(
+            key: _formKey,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+              children: [
+                TextFormField(
+                  controller: _titleController,
+                  decoration: const InputDecoration(
+                    labelText: 'Exam title',
+                    border: OutlineInputBorder(),
+                  ),
+                  validator: (value) => value == null || value.trim().isEmpty
+                      ? 'Enter an exam title'
+                      : null,
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: _batchId,
+                  decoration: const InputDecoration(
+                    labelText: 'Assign to batch',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    for (final batch in widget.batches)
+                      if (batch['id'] is String)
+                        DropdownMenuItem(
+                          value: batch['id'] as String,
+                          child: Text(
+                            '${batch['name'] ?? 'Batch'} · ${batch['courseName'] ?? ''}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                  ],
+                  validator: (value) =>
+                      value == null || value.isEmpty ? 'Choose a batch' : null,
+                  onChanged: (value) => setState(() => _batchId = value),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    _examNumberField(
+                      controller: _marksController,
+                      label: 'Marks per question',
+                      validator: (value) =>
+                          _requiredNumber(value, label: 'marks'),
+                    ),
+                    _examNumberField(
+                      controller: _passingMarksController,
+                      label: 'Passing marks',
+                      validator: (value) => _requiredNumber(
+                        value,
+                        label: 'passing marks',
+                        allowZero: true,
+                      ),
+                    ),
+                    _examNumberField(
+                      controller: _durationController,
+                      label: 'Duration (minutes)',
+                      validator: (value) =>
+                          _requiredNumber(value, label: 'duration'),
+                    ),
+                    _examNumberField(
+                      controller: _negativeMarksController,
+                      label: 'Negative marks',
+                      validator: (value) => _requiredNumber(
+                        value,
+                        label: 'negative marks',
+                        allowZero: true,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Review imported questions and select each correct answer before publishing.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 10),
+                for (var index = 0; index < _questions.length; index++)
+                  _questionCard(index),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () =>
+                        setState(() => _questions.add(_ExamQuestionFields())),
+                    icon: const Icon(Icons.add),
+                    label: const Text('Add question'),
+                  ),
+                ),
+                if (_errorMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      _errorMessage!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Cancel'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: _isImporting ? null : _publish,
+                icon: const Icon(Icons.publish_outlined),
+                label: const Text('Publish exam'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _examNumberField({
+    required TextEditingController controller,
+    required String label,
+    required String? Function(String?) validator,
+  }) => SizedBox(
+    width: 160,
+    child: TextFormField(
+      controller: controller,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: InputDecoration(
+        labelText: label,
+        border: const OutlineInputBorder(),
+      ),
+      validator: validator,
+    ),
+  );
+
+  Widget _questionCard(int index) {
+    final question = _questions[index];
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Question ${index + 1}',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                if (_questions.length > 1)
+                  IconButton(
+                    tooltip: 'Remove question',
+                    onPressed: () => setState(() {
+                      _questions.removeAt(index).dispose();
+                    }),
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+              ],
+            ),
+            TextFormField(
+              controller: question.questionText,
+              minLines: 2,
+              maxLines: 4,
+              decoration: const InputDecoration(
+                labelText: 'Question',
+                border: OutlineInputBorder(),
+              ),
+              validator: (value) => value == null || value.trim().isEmpty
+                  ? 'Enter question text'
+                  : null,
+            ),
+            const SizedBox(height: 10),
+            for (var optionIndex = 0; optionIndex < 4; optionIndex++) ...[
+              TextFormField(
+                controller: question.options[optionIndex],
+                decoration: InputDecoration(
+                  labelText: 'Option ${String.fromCharCode(65 + optionIndex)}',
+                  border: const OutlineInputBorder(),
+                ),
+                validator: (value) => value == null || value.trim().isEmpty
+                    ? 'Complete all four options'
+                    : null,
+              ),
+              const SizedBox(height: 8),
+            ],
+            DropdownButtonFormField<int>(
+              initialValue: question.correctOptionIndex,
+              decoration: const InputDecoration(
+                labelText: 'Correct answer',
+                border: OutlineInputBorder(),
+              ),
+              items: [
+                for (var optionIndex = 0; optionIndex < 4; optionIndex++)
+                  DropdownMenuItem(
+                    value: optionIndex,
+                    child: Text(
+                      'Option ${String.fromCharCode(65 + optionIndex)}',
+                    ),
+                  ),
+              ],
+              validator: (value) =>
+                  value == null ? 'Choose the correct answer' : null,
+              onChanged: (value) =>
+                  setState(() => question.correctOptionIndex = value),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _RecordFormSheet extends StatefulWidget {
