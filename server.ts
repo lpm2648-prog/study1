@@ -30,8 +30,12 @@ import { GoogleGenAI } from '@google/genai';
 import { createPool, db } from './src/db/index.ts';
 import * as schema from './src/db/schema.ts';
 import { sendEmail } from './src/services/emailService.ts';
-import { uploadStoredFile, deleteStoredFile, createStoredFileDownloadUrl } from './src/services/fileStorageService.ts';
-import { and, eq, desc, gte, inArray, sql, isNull, isNotNull } from 'drizzle-orm';
+import {
+  createStoredFileDownloadUrl,
+  deleteStoredFile,
+  uploadStoredFile,
+} from './src/services/fileStorageService.ts';
+import { and, desc, eq, gte, inArray, isNull, isNotNull, sql } from 'drizzle-orm';
 
 
 
@@ -2523,6 +2527,26 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       }
     }
 
+    if (account.role === 'STUDENT') {
+      const studentProfile = account.profiles.find(
+        (profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> => profile.role === 'STUDENT',
+      );
+      if (studentProfile) {
+        const [studentRecord] = await db
+          .select({ deletedAt: schema.students.deletedAt })
+          .from(schema.students)
+          .where(eq(schema.students.id, studentProfile.profile.id))
+          .limit(1);
+
+        if (studentRecord?.deletedAt) {
+          res.status(403).json({
+            code: 'STUDENT_ARCHIVED',
+            error: 'This student account has been archived. Contact your administrator.',
+          });
+          return;
+        }
+      }
+    }
     loginAttempts.delete(clientKey);
     const sessionId = randomBytes(32).toString('hex');
     authSessions.set(sessionId, { accountId: account.id, expiresAt: now + AUTH_SESSION_TTL_MS });
@@ -2751,289 +2775,50 @@ app.delete('/api/admin/students/:studentId', async (req: Request, res: Response)
     return;
   }
 
-  try {
-    const student = (await db
-      .select()
-      .from(schema.students)
-      .where(eq(schema.students.id, studentId))
-      .limit(1))[0];
-    const storedStudentProfile = authAccounts
-      .flatMap((account) => account.profiles)
-      .find((profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
-        profile.role === 'STUDENT' && profile.profile.id === studentId,
-      )?.profile;
-
-    if ((!student && !storedStudentProfile) || student?.deletedAt || student?.status === 'DELETED') {
-      res.status(404).json({ error: 'Active student not found.' });
-      return;
-    }
-
-    const studentBranchId = student?.branchId ?? storedStudentProfile?.branchId;
-    if (actor.role === 'BRANCH_ADMIN' && studentBranchId !== actor.branchId) {
-      res.status(404).json({ error: 'Student not found in your branch.' });
-      return;
-    }
-
-    if (student) {
-      await db
-        .update(schema.students)
-        .set({ deletedAt: new Date() })
-        .where(eq(schema.students.id, studentId));
-    } else {
-      if (!isArchivableStudentProfile(storedStudentProfile)) {
-        res.status(409).json({ error: 'The student profile is incomplete and cannot be archived.' });
-        return;
-      }
-
-      await db.insert(schema.students).values({
-        id: storedStudentProfile.id,
-        userId: storedStudentProfile.userId,
-        enrollmentNumber: storedStudentProfile.enrollmentNumber,
-        fullName: storedStudentProfile.fullName,
-        email: storedStudentProfile.email,
-        phone: storedStudentProfile.phone,
-        branchId: storedStudentProfile.branchId,
-        branchName: storedStudentProfile.branchName,
-        courseId: storedStudentProfile.courseId,
-        courseName: storedStudentProfile.courseName,
-        batchId: storedStudentProfile.batchId,
-        batchName: storedStudentProfile.batchName,
-        rollNumber: storedStudentProfile.rollNumber,
-        dateOfBirth: storedStudentProfile.dateOfBirth || null,
-        gender: storedStudentProfile.gender,
-        parentName: storedStudentProfile.parentName || null,
-        parentPhone: storedStudentProfile.parentPhone || null,
-        admissionDate: storedStudentProfile.admissionDate,
-        attendanceRate: storedStudentProfile.attendanceRate ?? 100,
-        studyStreakDays: storedStudentProfile.studyStreakDays ?? 0,
-        overallScorePercent: storedStudentProfile.overallScorePercent ?? 0,
-        totalFee: storedStudentProfile.totalFee,
-        paidFee: storedStudentProfile.paidFee,
-        pendingFee: storedStudentProfile.pendingFee,
-        status: storedStudentProfile.status,
-        deletedAt: new Date(),
-      });
-    }
-
-    // Invalidate sessions for the student's login account without deleting the account.
-    const studentAccountIds = authAccounts
-      .filter((account) =>
-        account.profiles.some((profile) =>
-          profile.role === 'STUDENT' && profile.profile.id === studentId,
-        ),
-      )
-      .map((account) => account.id);
-
-    for (const [sessionId, session] of authSessions) {
-      if (studentAccountIds.includes(session.accountId)) {
-        authSessions.delete(sessionId);
-      }
-    }
-
-    res.json({
-      success: true,
-      message: 'Student moved to Deleted Students.',
-    });
-  } catch (error) {
-    console.error('Student archive failed:', error);
-    res.status(500).json({ error: 'Could not archive the student.' });
-  }
-});
-
-// List archived students for administrators.
-app.get('/api/admin/deleted-students', async (req: Request, res: Response) => {
-  const actor = getSessionAccount(req);
-
-  if (!actor) {
-    res.status(401).json({ error: 'Sign in is required.' });
-    return;
-  }
-
-  if (!ADMIN_ROLES.has(actor.role)) {
-    res.status(403).json({ error: 'Administrator access is required.' });
-    return;
-  }
-
-  try {
-    const records = await db
-      .select()
-      .from(schema.students)
-      .where(isNotNull(schema.students.deletedAt))
-      .orderBy(desc(schema.students.deletedAt));
-
-    const visibleRecords = records.filter((student) =>
-      student.status !== 'DELETED' &&
-      (actor.role !== 'BRANCH_ADMIN' || student.branchId === actor.branchId),
+  const studentProfile = authAccounts
+    .flatMap((account) => account.profiles)
+    .find((profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
+      profile.role === 'STUDENT' && profile.profile.id === studentId,
     );
-
-    res.json(visibleRecords);
-  } catch (error) {
-    console.error('Deleted students fetch failed:', error);
-    res.status(500).json({ error: 'Failed to fetch deleted students.' });
-  }
-});
-
-// Restore an archived student.
-app.patch('/api/admin/students/:studentId/restore', async (req: Request, res: Response) => {
-  const actor = getSessionAccount(req);
-
-  if (!actor) {
-    res.status(401).json({ error: 'Sign in is required.' });
+  if (actor.role === 'BRANCH_ADMIN' && (!studentProfile || studentProfile.profile.branchId !== actor.branchId)) {
+    res.status(404).json({ error: 'Student not found in your branch.' });
     return;
   }
 
-  if (!ADMIN_ROLES.has(actor.role)) {
-    res.status(403).json({ error: 'Administrator access is required.' });
-    return;
-  }
-
-  const { studentId } = req.params;
-  if (!studentId?.trim()) {
-    res.status(400).json({ error: 'A student ID is required.' });
-    return;
-  }
+  const deletedAccountIds = authAccounts
+    .filter((account) => account.profiles.some((profile) =>
+      profile.role === 'STUDENT' && profile.profile.id === studentId,
+    ))
+    .map((account) => account.id);
+  const updatedAccounts = authAccounts
+    .filter((account) => !deletedAccountIds.includes(account.id))
+    .map((account) => ({
+      ...account,
+      profiles: account.profiles.flatMap((profile): AuthProfile[] => {
+        if (profile.role === 'STUDENT' && profile.profile.id === studentId) return [];
+        if (profile.role === 'PARENT') {
+          return [{
+            ...profile,
+            profile: {
+              ...profile.profile,
+              linkedStudents: profile.profile.linkedStudents.filter((student) => student.studentId !== studentId),
+            },
+          }];
+        }
+        return [profile];
+      }),
+    }));
 
   try {
-    const student = (await db
-      .select()
-      .from(schema.students)
-      .where(eq(schema.students.id, studentId))
-      .limit(1))[0];
-
-    if (!student || !student.deletedAt || student.status === 'DELETED') {
-      res.status(404).json({ error: 'Archived student not found.' });
-      return;
-    }
-
-    if (actor.role === 'BRANCH_ADMIN' && student.branchId !== actor.branchId) {
-      res.status(404).json({ error: 'Student not found in your branch.' });
-      return;
-    }
-
-    await db
-      .update(schema.students)
-      .set({ deletedAt: null })
-      .where(eq(schema.students.id, studentId));
-
-    res.json({
-      success: true,
-      message: 'Student restored successfully.',
-    });
-  } catch (error) {
-    console.error('Student restore failed:', error);
-    res.status(500).json({ error: 'Could not restore the student.' });
-  }
-});
-
-
-// Permanently remove the student's login/profile from the application.
-// Keep the student database row so historical records remain linked.
-app.delete('/api/admin/students/:studentId/permanent', async (req: Request, res: Response) => {
-  const actor = getSessionAccount(req);
-
-  if (!actor) {
-    res.status(401).json({ error: 'Sign in is required.' });
-    return;
-  }
-
-  if (!ADMIN_ROLES.has(actor.role)) {
-    res.status(403).json({ error: 'Administrator access is required.' });
-    return;
-  }
-
-  const { studentId } = req.params;
-  if (!studentId?.trim()) {
-    res.status(400).json({ error: 'A student ID is required.' });
-    return;
-  }
-
-  try {
-    const student = (await db
-      .select()
-      .from(schema.students)
-      .where(eq(schema.students.id, studentId))
-      .limit(1))[0];
-
-    if (!student || !student.deletedAt || student.status === 'DELETED') {
-      res.status(404).json({ error: 'Archived student not found.' });
-      return;
-    }
-
-    if (actor.role === 'BRANCH_ADMIN' && student.branchId !== actor.branchId) {
-      res.status(404).json({ error: 'Student not found in your branch.' });
-      return;
-    }
-
-    const originalAccounts = authAccounts;
-
-    const affectedAccountIds = originalAccounts
-      .filter((account) =>
-        account.profiles.some((profile) =>
-          profile.role === 'STUDENT' && profile.profile.id === studentId,
-        ),
-      )
-      .map((account) => account.id);
-
-    const updatedAccounts = originalAccounts
-      .map((account) => ({
-        ...account,
-        profiles: account.profiles.flatMap((profile): AuthProfile[] => {
-          if (profile.role === 'STUDENT' && profile.profile.id === studentId) {
-            return [];
-          }
-
-          if (profile.role === 'PARENT') {
-            return [{
-              ...profile,
-              profile: {
-                ...profile.profile,
-                linkedStudents: profile.profile.linkedStudents.filter(
-                  (linkedStudent) => linkedStudent.studentId !== studentId,
-                ),
-              },
-            }];
-          }
-
-          return [profile];
-        }),
-      }))
-      .filter((account) =>
-        account.profiles.length > 0 ||
-        account.role === 'SUPER_ADMIN' ||
-        account.role === 'INSTITUTE_ADMIN' ||
-        account.role === 'BRANCH_ADMIN',
-      );
-
-    // Save authentication changes first.
-    await saveAuthAccounts(updatedAccounts);
-
-    try {
-      await db
-        .update(schema.students)
-        .set({ status: 'DELETED' })
-        .where(eq(schema.students.id, studentId));
-    } catch (databaseError) {
-      // Restore authentication data if the database update fails.
-      await saveAuthAccounts(originalAccounts);
-      throw databaseError;
-    }
-
-    // Invalidate sessions for all affected accounts, including shared accounts.
+    await writeAuthAccounts(updatedAccounts);
+    authAccounts = updatedAccounts;
     for (const [sessionId, session] of authSessions) {
-      if (affectedAccountIds.includes(session.accountId)) {
-        authSessions.delete(sessionId);
-      }
+      if (deletedAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
     }
-
-    res.json({
-      success: true,
-      message: 'Student access and profile permanently removed. Historical records were retained.',
-    });
+    res.json({ success: true });
   } catch (error) {
-    console.error('Permanent student removal failed:', error);
-    res.status(500).json({
-      error: 'Could not permanently remove the student.',
-    });
+    console.error('Student deletion failed:', error);
+    res.status(500).json({ error: 'Could not delete the student account.' });
   }
 });
 
@@ -4444,114 +4229,8 @@ app.get('/api/students', async (req: Request, res: Response) => {
   }
 
   try {
-    const records = await db
-      .select()
-      .from(schema.students)
-      .where(isNull(schema.students.deletedAt))
-      .orderBy(desc(schema.students.admissionDate));
-
-    const activeRecords = records.filter(
-      (student) => student.status !== 'DELETED',
-    );
-
-    let visibleRecords = activeRecords;
-
-    switch (actor.role) {
-      case 'SUPER_ADMIN':
-      case 'INSTITUTE_ADMIN':
-        break;
-
-      case 'BRANCH_ADMIN':
-        if (!actor.branchId) {
-          res.status(403).json({
-            error: 'Your administrator account has no assigned branch.',
-          });
-          return;
-        }
-        visibleRecords = activeRecords.filter(
-          (student) => student.branchId === actor.branchId,
-        );
-        break;
-
-      case 'STUDENT': {
-        const studentProfile = actor.profiles.find(
-          (profile) => profile.role === 'STUDENT',
-        );
-
-        if (!studentProfile ||
-            studentProfile.profile.userId !== actor.id) {
-          res.status(403).json({
-            error: 'A valid student profile is required.',
-          });
-          return;
-        }
-
-        visibleRecords = activeRecords.filter(
-          (student) =>
-            student.id === studentProfile.profile.id &&
-            student.userId === actor.id,
-        );
-        break;
-      }
-
-      case 'PARENT': {
-        const parentProfile = actor.profiles.find(
-          (profile) => profile.role === 'PARENT',
-        );
-
-        if (!parentProfile ||
-            parentProfile.profile.userId !== actor.id) {
-          res.status(403).json({
-            error: 'A valid parent profile is required.',
-          });
-          return;
-        }
-
-        const linkedStudentIds = new Set(
-          parentProfile.profile.linkedStudents.map(
-            (linked) => linked.studentId,
-          ),
-        );
-
-        visibleRecords = activeRecords.filter(
-          (student) => linkedStudentIds.has(student.id),
-        );
-        break;
-      }
-
-      case 'TEACHER': {
-        const teacherProfile = actor.profiles.find(
-          (profile) => profile.role === 'TEACHER',
-        );
-
-        if (!teacherProfile ||
-            teacherProfile.profile.userId !== actor.id) {
-          res.status(403).json({
-            error: 'A valid teacher profile is required.',
-          });
-          return;
-        }
-
-        const assignedBatchIds = new Set(
-          teacherProfile.profile.assignedBatches.map(
-            (batch) => batch.batchId,
-          ),
-        );
-
-        visibleRecords = activeRecords.filter(
-          (student) => assignedBatchIds.has(student.batchId),
-        );
-        break;
-      }
-
-      default:
-        res.status(403).json({
-          error: 'Your account role cannot access the student roster.',
-        });
-        return;
-    }
-
-    res.json(visibleRecords);
+    const records = await db.select().from(schema.students).orderBy(desc(schema.students.admissionDate));
+    res.json(records);
   } catch (err: any) {
     console.error('Student roster fetch failed:', err);
     res.status(500).json({ error: 'Failed to fetch student roster' });
