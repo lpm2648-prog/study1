@@ -2775,27 +2775,37 @@ app.delete('/api/admin/students/:studentId', async (req: Request, res: Response)
     return;
   }
 
-  const studentProfile = authAccounts
-    .flatMap((account) => account.profiles)
-    .find((profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
-      profile.role === 'STUDENT' && profile.profile.id === studentId,
-    );
-  if (actor.role === 'BRANCH_ADMIN' && (!studentProfile || studentProfile.profile.branchId !== actor.branchId)) {
-    res.status(404).json({ error: 'Student not found in your branch.' });
-    return;
-  }
+  try {
+    const [studentRecord] = await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.id, studentId))
+      .limit(1);
+    if (!studentRecord) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
 
-  const deletedAccountIds = authAccounts
-    .filter((account) => account.profiles.some((profile) =>
-      profile.role === 'STUDENT' && profile.profile.id === studentId,
-    ))
-    .map((account) => account.id);
-  const updatedAccounts = authAccounts
-    .filter((account) => !deletedAccountIds.includes(account.id))
-    .map((account) => ({
+    const studentProfile = authAccounts
+      .flatMap((account) => account.profiles)
+      .find((profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
+        profile.role === 'STUDENT' && profile.profile.id === studentId,
+      );
+    if (actor.role === 'BRANCH_ADMIN' &&
+      (!actor.branchId || studentRecord.branchId !== actor.branchId ||
+        (studentProfile && studentProfile.profile.branchId !== actor.branchId))) {
+      res.status(404).json({ error: 'Student not found in your branch.' });
+      return;
+    }
+
+    const studentAccountIds = authAccounts
+      .filter((account) => account.profiles.some((profile) =>
+        profile.role === 'STUDENT' && profile.profile.id === studentId,
+      ))
+      .map((account) => account.id);
+    const updatedAccounts = authAccounts.map((account) => ({
       ...account,
       profiles: account.profiles.flatMap((profile): AuthProfile[] => {
-        if (profile.role === 'STUDENT' && profile.profile.id === studentId) return [];
         if (profile.role === 'PARENT') {
           return [{
             ...profile,
@@ -2809,12 +2819,22 @@ app.delete('/api/admin/students/:studentId', async (req: Request, res: Response)
       }),
     }));
 
-  try {
+    const deletedAt = new Date();
+    await db.transaction(async (transaction) => {
+      await transaction
+        .update(schema.students)
+        .set({ deletedAt, status: 'DELETED' })
+        .where(eq(schema.students.id, studentId));
+      await transaction
+        .update(schema.users)
+        .set({ isActive: false })
+        .where(eq(schema.users.id, studentRecord.userId));
+    });
+    for (const [sessionId, session] of authSessions) {
+      if (studentAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
+    }
     await writeAuthAccounts(updatedAccounts);
     authAccounts = updatedAccounts;
-    for (const [sessionId, session] of authSessions) {
-      if (deletedAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
-    }
     res.json({ success: true });
   } catch (error) {
     console.error('Student deletion failed:', error);
@@ -2839,31 +2859,66 @@ app.delete('/api/admin/teachers/:teacherId', async (req: Request, res: Response)
     res.status(400).json({ error: 'A teacher ID is required.' });
     return;
   }
-  const teacherProfile = authAccounts
-    .flatMap((account) => account.profiles)
-    .find((profile): profile is Extract<AuthProfile, { role: 'TEACHER' }> =>
-      profile.role === 'TEACHER' && profile.profile.id === teacherId,
-    );
-  if (actor.role === 'BRANCH_ADMIN' &&
-    (!teacherProfile || !actor.branchId || !teacherProfile.profile.assignedBranchIds.includes(actor.branchId))) {
-    res.status(404).json({ error: 'Teacher not found in your branch.' });
-    return;
-  }
-
-  const deletedAccountIds = authAccounts
-    .filter((account) => account.role === 'TEACHER' && account.profiles.some((profile) =>
-      profile.role === 'TEACHER' && profile.profile.id === teacherId,
-    ))
-    .map((account) => account.id);
-  const updatedAccounts = authAccounts.filter((account) => !deletedAccountIds.includes(account.id));
+  let accountStoreUpdated = false;
   try {
+    const [teacherRecord] = await db
+      .select()
+      .from(schema.teachers)
+      .where(eq(schema.teachers.id, teacherId))
+      .limit(1);
+    if (!teacherRecord) {
+      res.status(404).json({ error: 'Teacher not found.' });
+      return;
+    }
+    const teacherProfile = authAccounts
+      .flatMap((account) => account.profiles)
+      .find((profile): profile is Extract<AuthProfile, { role: 'TEACHER' }> =>
+        profile.role === 'TEACHER' && profile.profile.id === teacherId,
+      );
+    if (actor.role === 'BRANCH_ADMIN' &&
+      (!teacherProfile || !actor.branchId || !teacherProfile.profile.assignedBranchIds.includes(actor.branchId))) {
+      res.status(404).json({ error: 'Teacher not found in your branch.' });
+      return;
+    }
+
+    const deletedAccountIds = authAccounts
+      .filter((account) => account.role === 'TEACHER' && account.profiles.some((profile) =>
+        profile.role === 'TEACHER' && profile.profile.id === teacherId,
+      ))
+      .map((account) => account.id);
+    const updatedAccounts = authAccounts.filter((account) => !deletedAccountIds.includes(account.id));
     await writeAuthAccounts(updatedAccounts);
+    accountStoreUpdated = true;
+    const deletedTeacher = await db.transaction(async (transaction) => {
+      const [deleted] = await transaction
+        .delete(schema.teachers)
+        .where(eq(schema.teachers.id, teacherId))
+        .returning({ userId: schema.teachers.userId });
+      if (deleted) {
+        await transaction
+          .delete(schema.users)
+          .where(eq(schema.users.id, deleted.userId));
+      }
+      return deleted;
+    });
+    if (!deletedTeacher) {
+      await writeAuthAccounts(authAccounts);
+      res.status(404).json({ error: 'Teacher not found.' });
+      return;
+    }
     authAccounts = updatedAccounts;
     for (const [sessionId, session] of authSessions) {
       if (deletedAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
     }
     res.json({ success: true });
   } catch (error) {
+    if (accountStoreUpdated) {
+      try {
+        await writeAuthAccounts(authAccounts);
+      } catch (restoreError) {
+        console.error('Failed to restore teacher login accounts after deletion error:', restoreError);
+      }
+    }
     console.error('Teacher deletion failed:', error);
     res.status(500).json({ error: 'Could not delete the teacher account.' });
   }
@@ -4229,7 +4284,11 @@ app.get('/api/students', async (req: Request, res: Response) => {
   }
 
   try {
-    const records = await db.select().from(schema.students).orderBy(desc(schema.students.admissionDate));
+    const records = await db
+      .select()
+      .from(schema.students)
+      .where(isNull(schema.students.deletedAt))
+      .orderBy(desc(schema.students.admissionDate));
     res.json(records);
   } catch (err: any) {
     console.error('Student roster fetch failed:', err);
