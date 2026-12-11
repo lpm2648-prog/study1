@@ -64,6 +64,7 @@ export const courses = pgTable('courses', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   code: text('code').notNull().unique(),
+  category: text('category').notNull().default('Foundation'),
   classLevel: text('class_level').notNull().default(''),
   targetExam: text('target_exam').notNull(),
   durationMonths: integer('duration_months').notNull(),
@@ -85,6 +86,8 @@ export const subjects = pgTable('subjects', {
   courseId: text('course_id').notNull(),
   colorCode: text('color_code'),
   iconName: text('icon_name'),
+  description: text('description').notNull().default(''),
+  totalChapters: integer('total_chapters').notNull().default(0),
 });
 
 // 6. Chapters & Syllabus
@@ -94,6 +97,10 @@ export const chapters = pgTable('chapters', {
   name: text('name').notNull(),
   chapterNumber: integer('chapter_number').notNull(),
   totalLectures: integer('total_lectures').default(0),
+  description: text('description').notNull().default(''),
+  estimatedHours: integer('estimated_hours').notNull().default(0),
+  totalNotes: integer('total_notes').notNull().default(0),
+  isCompleted: boolean('is_completed').notNull().default(false),
 });
 
 // 7. Cohorts / Batches
@@ -105,6 +112,11 @@ export const batches = pgTable('batches', {
   branchName: text('branch_name').notNull(),
   courseId: text('course_id').notNull(),
   courseName: text('course_name').notNull(),
+  classLevel: text('class_level').notNull().default(''),
+  academicYear: text('academic_year').notNull().default(''),
+  startDate: text('start_date').notNull().default(''),
+  endDate: text('end_date').notNull().default(''),
+  teacherIds: jsonb('teacher_ids').$type<string[]>().notNull().default([]),
   roomNumber: text('room_number').notNull(),
   timing: text('timing').notNull(),
   maxCapacity: integer('max_capacity').default(60),
@@ -116,22 +128,29 @@ export const batches = pgTable('batches', {
 export const timetableSlots = pgTable('timetable_slots', {
   id: text('id').primaryKey(),
   batchId: text('batch_id').notNull(),
+  batchName: text('batch_name').notNull().default(''),
   dayOfWeek: text('day_of_week').notNull(),
   startTime: text('start_time').notNull(),
   endTime: text('end_time').notNull(),
   subjectName: text('subject_name').notNull(),
+  subjectId: text('subject_id').notNull().default(''),
+  teacherId: text('teacher_id').notNull().default(''),
   teacherName: text('teacher_name').notNull(),
   room: text('room').notNull(),
+  isLiveClass: boolean('is_live_class').notNull().default(false),
+  liveClassUrl: text('live_class_url'),
 });
 
 // 9. Student Profiles
 export const students = pgTable('students', {
   id: text('id').primaryKey(),
   userId: text('user_id').notNull(),
+  classLevel: text('class_level').notNull().default(''),
   enrollmentNumber: text('enrollment_number').notNull().unique(),
   fullName: text('full_name').notNull(),
   email: text('email').notNull(),
   phone: text('phone').notNull(),
+  avatarUrl: text('avatar_url'),
   branchId: text('branch_id').notNull(),
   branchName: text('branch_name').notNull(),
   courseId: text('course_id').notNull(),
@@ -147,6 +166,10 @@ export const students = pgTable('students', {
   gender: text('gender').default('MALE'),
   parentName: text('parent_name'),
   parentPhone: text('parent_phone'),
+  parentEmail: text('parent_email'),
+  parentUserId: text('parent_user_id'),
+  parentRelation: text('parent_relation'),
+  feeStatementSharedAt: text('fee_statement_shared_at'),
   admissionDate: text('admission_date').notNull(),
   attendanceRate: doublePrecision('attendance_rate').default(100),
   studyStreakDays: integer('study_streak_days').default(1),
@@ -166,6 +189,7 @@ export const teachers = pgTable('teachers', {
   fullName: text('full_name').notNull(),
   email: text('email').notNull(),
   phone: text('phone').notNull(),
+  avatarUrl: text('avatar_url'),
   employeeCode: text('employee_code').notNull().unique(),
   designation: text('designation').notNull(),
   department: text('department').notNull(),
@@ -173,6 +197,15 @@ export const teachers = pgTable('teachers', {
   qualifications: text('qualifications').notNull(),
   experienceYears: integer('experience_years').default(5),
   branchName: text('branch_name').notNull(),
+  assignedBranchIds: jsonb('assigned_branch_ids').$type<string[]>().notNull().default([]),
+  assignedSubjectIds: jsonb('assigned_subject_ids').$type<string[]>().notNull().default([]),
+  assignedSubjects: jsonb('assigned_subjects').$type<string[]>().notNull().default([]),
+  assignedBatches: jsonb('assigned_batches').$type<Array<{
+    batchId: string;
+    batchName: string;
+    branchName: string;
+    subjectName: string;
+  }>>().notNull().default([]),
   rating: doublePrecision('rating').default(5.0),
   joiningDate: text('joining_date').notNull(),
   status: text('status').default('ACTIVE').notNull(),
@@ -187,6 +220,15 @@ export const parents = pgTable('parents', {
   phone: text('phone').notNull(),
   occupation: text('occupation'),
   address: text('address'),
+  linkedStudents: jsonb('linked_students').$type<Array<{
+    studentId: string;
+    enrollmentNumber: string;
+    studentName: string;
+    batchName: string;
+    branchName: string;
+    attendancePercent: number;
+    pendingFee: number;
+  }>>().notNull().default([]),
 });
 
 // 12. Attendance Records
@@ -194,11 +236,13 @@ export const attendanceRecords = pgTable('attendance_records', {
   id: text('id').primaryKey(),
   studentId: text('student_id').notNull(),
   studentName: text('student_name').notNull(),
+  enrollmentNumber: text('enrollment_number').notNull().default(''),
   rollNumber: text('roll_number').notNull(),
   batchId: text('batch_id').notNull(),
   batchName: text('batch_name').notNull(),
   date: text('date').notNull(),
   status: text('status').notNull(), // PRESENT, ABSENT, LATE
+  markedByTeacherId: text('marked_by_teacher_id').notNull().default(''),
   markedByTeacherName: text('marked_by_teacher_name').notNull(),
   remarks: text('remarks'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -224,12 +268,14 @@ export const assignments = pgTable('assignments', {
   id: text('id').primaryKey(),
   title: text('title').notNull(),
   description: text('description').notNull(),
+  subjectId: text('subject_id').notNull().default(''),
   subjectName: text('subject_name').notNull(),
   batchId: text('batch_id').notNull(),
   batchName: text('batch_name').notNull(),
   assignedByTeacherName: text('assigned_by_teacher_name').notNull(),
   dueDate: text('due_date').notNull(),
   maxMarks: integer('max_marks').notNull(),
+  attachmentUrl: text('attachment_url'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -252,7 +298,10 @@ export const assignmentSubmissions = pgTable('assignment_submissions', {
 export const examinations = pgTable('examinations', {
   id: text('id').primaryKey(),
   title: text('title').notNull(),
+  classLevel: text('class_level').notNull().default(''),
+  courseId: text('course_id').notNull().default(''),
   courseName: text('course_name').notNull(),
+  batchIds: jsonb('batch_ids').$type<string[]>().notNull().default([]),
   batchNames: jsonb('batch_names').notNull(), // array of strings
   totalQuestions: integer('total_questions').notNull(),
   totalMarks: doublePrecision('total_marks').notNull(),
@@ -268,7 +317,10 @@ export const examinations = pgTable('examinations', {
 export const examQuestions = pgTable('exam_questions', {
   id: text('id').primaryKey(),
   examId: text('exam_id').notNull(),
+  subjectId: text('subject_id').notNull().default(''),
   subjectName: text('subject_name').notNull(),
+  chapterId: text('chapter_id'),
+  chapterName: text('chapter_name'),
   questionText: text('question_text').notNull(),
   optionsJson: jsonb('options_json').notNull(), // array of { id, optionText, isCorrect }
   explanation: text('explanation').notNull(),
@@ -306,11 +358,13 @@ export const feePayments = pgTable('fee_payments', {
   enrollmentNumber: text('enrollment_number').notNull(),
   batchName: text('batch_name').notNull(),
   amount: doublePrecision('amount').notNull(),
+  feeBreakdown: jsonb('fee_breakdown').$type<Array<{ label: string; amount: number }>>().notNull().default([]),
   paymentMethod: text('payment_method').notNull(), // UPI, NET_BANKING, CREDIT_CARD, CASH
   transactionReference: text('transaction_reference').notNull(),
   paymentDate: text('payment_date').notNull(),
   feeType: text('fee_type').notNull(),
   status: text('status').default('SUCCESS').notNull(),
+  invoicePdfUrl: text('invoice_pdf_url'),
 });
 
 // 20. Notices & Announcements
@@ -320,6 +374,8 @@ export const announcements = pgTable('announcements', {
   content: text('content').notNull(),
   priority: text('priority').default('HIGH').notNull(),
   targetRoles: jsonb('target_roles').notNull(), // array of strings
+  branchId: text('branch_id'),
+  branchName: text('branch_name'),
   senderName: text('sender_name').notNull(),
   senderRole: text('sender_role').notNull(),
   publishedAt: text('published_at').notNull(),
@@ -328,6 +384,7 @@ export const announcements = pgTable('announcements', {
 // 21. System Security & Activity Logs
 export const activityLogs = pgTable('activity_logs', {
   id: text('id').primaryKey(),
+  userId: text('user_id').notNull().default(''),
   actorName: text('actor_name').notNull(),
   actorRole: text('actor_role').notNull(),
   action: text('action').notNull(),

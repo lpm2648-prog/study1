@@ -36,6 +36,8 @@ function HighStudyWorkspace({
     exams, 
     recordExamAttempt,
     students,
+    syncError,
+    refreshData,
   } = useHighStudy();
 
   const [activeTab, setActiveTab] = useState<string>('overview');
@@ -93,6 +95,25 @@ function HighStudyWorkspace({
         onOpenSupport={() => setIsSupportOpen(true)}
         onOpenDataControls={() => setIsDataControlsOpen(true)}
       />
+      {syncError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-4 border-b border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-100"
+        >
+          <span className="min-w-0 flex-1 truncate">
+            Data sync needs attention: {syncError}
+          </span>
+          <button
+            type="button"
+            className="shrink-0 font-semibold underline"
+            onClick={() => {
+              void refreshData();
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Main Workspace Body */}
       <div className="flex-1 flex flex-col md:flex-row overflow-hidden">

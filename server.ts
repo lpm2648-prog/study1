@@ -2737,8 +2737,158 @@ app.post('/api/admin/accounts', async (req: Request, res: Response) => {
       emailVerifiedAt: null,
       profiles: payload.profiles,
     }, payload.password)));
+    const previousAccounts = authAccounts;
     const updatedAccounts = [...authAccounts, ...created];
     await saveAuthAccounts(updatedAccounts);
+    try {
+      await db.transaction(async (transaction) => {
+        await transaction.insert(schema.users).values(created.map((account) => ({
+          id: account.id,
+          email: account.email,
+          name: account.name,
+          phone: account.phone || null,
+          role: account.role,
+          branchId: account.branchId || null,
+          branchName: account.branchName || null,
+          isActive: true,
+          createdAt: new Date(account.createdAt),
+        }))).onConflictDoNothing();
+
+        for (const profile of incoming.flatMap((payload) => payload.profiles)) {
+          if (profile.role === 'STUDENT') {
+            const student = profile.profile;
+            await transaction.insert(schema.students).values({
+              id: student.id,
+              userId: student.userId,
+              classLevel: student.classLevel || '',
+              enrollmentNumber: student.enrollmentNumber,
+              fullName: student.fullName,
+              email: student.email,
+              phone: student.phone,
+              avatarUrl: student.avatarUrl || null,
+              branchId: student.branchId,
+              branchName: student.branchName,
+              courseId: student.courseId,
+              courseName: student.courseName,
+              feeBreakdown: student.feeBreakdown || [],
+              batchId: student.batchId,
+              batchName: student.batchName,
+              rollNumber: student.rollNumber,
+              dateOfBirth: student.dateOfBirth || null,
+              gender: student.gender || 'OTHER',
+              parentName: student.parentName || null,
+              parentPhone: student.parentPhone || null,
+              parentEmail: student.parentEmail || null,
+              parentUserId: student.parentUserId || null,
+              parentRelation: student.parentRelation || null,
+              feeStatementSharedAt: student.feeStatementSharedAt || null,
+              admissionDate: student.admissionDate,
+              attendanceRate: student.attendanceRate,
+              studyStreakDays: student.studyStreakDays,
+              overallScorePercent: student.overallScorePercent,
+              totalFee: student.totalFee,
+              paidFee: student.paidFee,
+              pendingFee: student.pendingFee,
+              status: student.status,
+            }).onConflictDoUpdate({
+              target: schema.students.id,
+              set: {
+                userId: student.userId,
+                classLevel: student.classLevel || '',
+                fullName: student.fullName,
+                email: student.email,
+                phone: student.phone,
+                avatarUrl: student.avatarUrl || null,
+                branchId: student.branchId,
+                branchName: student.branchName,
+                courseId: student.courseId,
+                courseName: student.courseName,
+                feeBreakdown: student.feeBreakdown || [],
+                batchId: student.batchId,
+                batchName: student.batchName,
+                rollNumber: student.rollNumber,
+                parentName: student.parentName || null,
+                parentPhone: student.parentPhone || null,
+                parentEmail: student.parentEmail || null,
+                parentUserId: student.parentUserId || null,
+                parentRelation: student.parentRelation || null,
+                totalFee: student.totalFee,
+                paidFee: student.paidFee,
+                pendingFee: student.pendingFee,
+                status: student.status,
+              },
+            });
+          } else if (profile.role === 'TEACHER') {
+            const teacher = profile.profile;
+            const assignedBranchIds = teacher.assignedBranchIds || [];
+            await transaction.insert(schema.teachers).values({
+              id: teacher.id,
+              userId: teacher.userId,
+              fullName: teacher.fullName,
+              email: teacher.email,
+              phone: teacher.phone,
+              avatarUrl: teacher.avatarUrl || null,
+              employeeCode: teacher.employeeCode || `EMP-${teacher.id}`,
+              designation: 'Teacher',
+              department: 'Academics',
+              specialization: teacher.specialization || '',
+              qualifications: teacher.qualification || '',
+              experienceYears: teacher.experienceYears || 0,
+              branchName: assignedBranchIds.join(', '),
+              assignedBranchIds,
+              assignedSubjectIds: teacher.assignedSubjectIds || [],
+              assignedSubjects: teacher.assignedSubjects || [],
+              assignedBatches: teacher.assignedBatches || [],
+              rating: teacher.rating || 5,
+              joiningDate: teacher.joiningDate,
+              status: 'ACTIVE',
+            }).onConflictDoUpdate({
+              target: schema.teachers.id,
+              set: {
+                userId: teacher.userId,
+                fullName: teacher.fullName,
+                email: teacher.email,
+                phone: teacher.phone,
+                avatarUrl: teacher.avatarUrl || null,
+                specialization: teacher.specialization || '',
+                qualifications: teacher.qualification || '',
+                experienceYears: teacher.experienceYears || 0,
+                assignedBranchIds,
+                assignedSubjectIds: teacher.assignedSubjectIds || [],
+                assignedSubjects: teacher.assignedSubjects || [],
+                assignedBatches: teacher.assignedBatches || [],
+              },
+            });
+          } else {
+            const parent = profile.profile;
+            await transaction.insert(schema.parents).values({
+              id: parent.id,
+              userId: parent.userId,
+              fullName: parent.fullName,
+              email: parent.email,
+              phone: parent.phone,
+              occupation: parent.occupation || null,
+              address: parent.address || null,
+              linkedStudents: parent.linkedStudents || [],
+            }).onConflictDoUpdate({
+              target: schema.parents.id,
+              set: {
+                userId: parent.userId,
+                fullName: parent.fullName,
+                email: parent.email,
+                phone: parent.phone,
+                occupation: parent.occupation || null,
+                address: parent.address || null,
+                linkedStudents: parent.linkedStudents || [],
+              },
+            });
+          }
+        }
+      });
+    } catch (databaseError) {
+      await saveAuthAccounts(previousAccounts);
+      throw databaseError;
+    }
     const deliveryResults = await Promise.all(created.map(async (account) => {
       try {
         return await issueOtpEmail(account, 'EMAIL_VERIFICATION');
@@ -2757,6 +2907,534 @@ app.post('/api/admin/accounts', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/admin/data/import', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to import browser data.' });
+    return;
+  }
+  if (actor.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Only the Super Admin can import browser data.' });
+    return;
+  }
+
+  const data = req.body?.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    res.status(400).json({ error: 'A browser data snapshot is required.' });
+    return;
+  }
+
+  const asRecords = (key: string): Array<Record<string, unknown>> => {
+    const value = (data as Record<string, unknown>)[key];
+    return Array.isArray(value)
+      ? value.filter((item): item is Record<string, unknown> =>
+          typeof item === 'object' && item !== null && !Array.isArray(item))
+      : [];
+  };
+  const text = (record: Record<string, unknown>, key: string, fallback = '') =>
+    typeof record[key] === 'string' ? (record[key] as string).trim() : fallback;
+  const number = (record: Record<string, unknown>, key: string, fallback = 0) => {
+    const value = record[key];
+    return typeof value === 'number' && Number.isFinite(value)
+      ? value
+      : typeof value === 'string' && Number.isFinite(Number(value))
+        ? Number(value)
+        : fallback;
+  };
+  const bool = (record: Record<string, unknown>, key: string, fallback = true) =>
+    typeof record[key] === 'boolean' ? record[key] as boolean : fallback;
+  const array = (record: Record<string, unknown>, key: string) =>
+    Array.isArray(record[key]) ? record[key] as unknown[] : [];
+  const importedCounts: Record<string, number> = {};
+
+  try {
+    await db.transaction(async (transaction) => {
+      const branches = asRecords('branches')
+        .filter((record) => text(record, 'id') && text(record, 'name') && text(record, 'code'));
+      if (branches.length) {
+        importedCounts.branches = (await transaction.insert(schema.branches).values(
+          branches.map((record) => ({
+            id: text(record, 'id'),
+            instituteId: 'inst-001',
+            name: text(record, 'name'),
+            code: text(record, 'code').toUpperCase(),
+            city: text(record, 'city', 'Unknown'),
+            address: text(record, 'address'),
+            phone: text(record, 'phone'),
+            email: text(record, 'email'),
+            branchAdminName: text(record, 'branchAdminName') || null,
+            activeRevenue: number(record, 'activeRevenue'),
+            isActive: bool(record, 'isActive'),
+            createdAt: new Date(text(record, 'createdAt') || Date.now()),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.branches.id })).length;
+      }
+
+      const courses = asRecords('courses')
+        .filter((record) => text(record, 'id') && text(record, 'name') && text(record, 'code'));
+      if (courses.length) {
+        importedCounts.courses = (await transaction.insert(schema.courses).values(
+          courses.map((record) => ({
+            id: text(record, 'id'),
+            name: text(record, 'name'),
+            code: text(record, 'code').toUpperCase(),
+            category: text(record, 'category', 'Foundation'),
+            classLevel: text(record, 'classLevel'),
+            targetExam: text(record, 'targetExam', 'General'),
+            durationMonths: Math.max(1, Math.round(number(record, 'durationMonths', 12))),
+            totalFee: number(record, 'totalFee'),
+            additionalFees: array(record, 'additionalFees')
+              .filter((fee): fee is { label: string; amount: number } =>
+                typeof fee === 'object' && fee !== null &&
+                'label' in fee && typeof fee.label === 'string' &&
+                'amount' in fee && typeof fee.amount === 'number' &&
+                Number.isFinite(fee.amount)),
+            description: text(record, 'description'),
+            isActive: bool(record, 'isActive'),
+            createdAt: new Date(text(record, 'createdAt') || Date.now()),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.courses.id })).length;
+      }
+
+      const subjects = asRecords('subjects')
+        .filter((record) => text(record, 'id') && text(record, 'name') && text(record, 'courseId'));
+      if (subjects.length) {
+        importedCounts.subjects = (await transaction.insert(schema.subjects).values(
+          subjects.map((record) => ({
+            id: text(record, 'id'),
+            name: text(record, 'name'),
+            code: text(record, 'code', text(record, 'name').slice(0, 4)).toUpperCase(),
+            courseId: text(record, 'courseId'),
+            colorCode: text(record, 'colorCode'),
+            iconName: text(record, 'iconName', text(record, 'icon')),
+            description: text(record, 'description'),
+            totalChapters: Math.max(0, Math.round(number(record, 'totalChapters'))),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.subjects.id })).length;
+      }
+
+      const chapters = asRecords('chapters')
+        .filter((record) => text(record, 'id') && text(record, 'subjectId'));
+      if (chapters.length) {
+        importedCounts.chapters = (await transaction.insert(schema.chapters).values(
+          chapters.map((record) => ({
+            id: text(record, 'id'),
+            subjectId: text(record, 'subjectId'),
+            name: text(record, 'title', text(record, 'name', 'Chapter')),
+            chapterNumber: Math.max(1, Math.round(number(record, 'chapterNumber', 1))),
+            totalLectures: Math.max(0, Math.round(number(record, 'totalLectures'))),
+            description: text(record, 'description'),
+            estimatedHours: Math.max(0, Math.round(number(record, 'estimatedHours'))),
+            totalNotes: Math.max(0, Math.round(number(record, 'totalNotes'))),
+            isCompleted: bool(record, 'isCompleted', false),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.chapters.id })).length;
+      }
+
+      const batches = asRecords('batches')
+        .filter((record) => text(record, 'id') && text(record, 'name') && text(record, 'code'));
+      if (batches.length) {
+        importedCounts.batches = (await transaction.insert(schema.batches).values(
+          batches.map((record) => ({
+            id: text(record, 'id'),
+            name: text(record, 'name'),
+            code: text(record, 'code').toUpperCase(),
+            branchId: text(record, 'branchId', 'branch-01'),
+            branchName: text(record, 'branchName', 'Main Campus'),
+            courseId: text(record, 'courseId', 'course-01'),
+            courseName: text(record, 'courseName', 'Course'),
+            classLevel: text(record, 'classLevel'),
+            academicYear: text(record, 'academicYear'),
+            startDate: text(record, 'startDate'),
+            endDate: text(record, 'endDate'),
+            teacherIds: array(record, 'teacherIds')
+              .filter((id): id is string => typeof id === 'string'),
+            roomNumber: text(record, 'roomNumber'),
+            timing: text(record, 'timing'),
+            maxCapacity: Math.max(1, Math.round(number(record, 'maxCapacity', 60))),
+            status: text(record, 'status', 'ONGOING'),
+            createdAt: new Date(text(record, 'createdAt') || Date.now()),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.batches.id })).length;
+      }
+
+      const timetable = asRecords('timetable')
+        .filter((record) => text(record, 'id') && text(record, 'batchId'));
+      if (timetable.length) {
+        importedCounts.timetable = (await transaction.insert(schema.timetableSlots).values(
+          timetable.map((record) => ({
+            id: text(record, 'id'),
+            batchId: text(record, 'batchId'),
+            batchName: text(record, 'batchName'),
+            dayOfWeek: text(record, 'dayOfWeek', 'Monday'),
+            startTime: text(record, 'startTime'),
+            endTime: text(record, 'endTime'),
+            subjectName: text(record, 'subjectName'),
+            subjectId: text(record, 'subjectId'),
+            teacherId: text(record, 'teacherId'),
+            teacherName: text(record, 'teacherName', 'Imported'),
+            room: text(record, 'liveClassUrl', text(record, 'room')),
+            isLiveClass: bool(record, 'isLiveClass', false),
+            liveClassUrl: text(record, 'liveClassUrl') || null,
+          })),
+        ).onConflictDoNothing().returning({ id: schema.timetableSlots.id })).length;
+      }
+
+      const students = asRecords('students')
+        .filter((record) => text(record, 'id') && text(record, 'enrollmentNumber') && text(record, 'fullName'));
+      if (students.length) {
+        importedCounts.students = (await transaction.insert(schema.students).values(
+          students.map((record) => ({
+            id: text(record, 'id'),
+            userId: text(record, 'userId', text(record, 'id')),
+            classLevel: text(record, 'classLevel'),
+            enrollmentNumber: text(record, 'enrollmentNumber'),
+            fullName: text(record, 'fullName'),
+            email: text(record, 'email'),
+            phone: text(record, 'phone'),
+            avatarUrl: text(record, 'avatarUrl') || null,
+            branchId: text(record, 'branchId', 'branch-01'),
+            branchName: text(record, 'branchName', 'Main Campus'),
+            courseId: text(record, 'courseId', 'course-01'),
+            courseName: text(record, 'courseName', 'Course'),
+            feeBreakdown: array(record, 'feeBreakdown')
+              .filter((fee): fee is { label: string; amount: number } =>
+                typeof fee === 'object' && fee !== null &&
+                'label' in fee && typeof fee.label === 'string' &&
+                'amount' in fee && typeof fee.amount === 'number' &&
+                Number.isFinite(fee.amount)),
+            batchId: text(record, 'batchId', 'batch-01'),
+            batchName: text(record, 'batchName', 'Batch'),
+            rollNumber: text(record, 'rollNumber', '01'),
+            dateOfBirth: text(record, 'dateOfBirth') || null,
+            gender: text(record, 'gender', 'OTHER'),
+            parentName: text(record, 'parentName') || null,
+            parentPhone: text(record, 'parentPhone') || null,
+            parentEmail: text(record, 'parentEmail') || null,
+            parentUserId: text(record, 'parentUserId') || null,
+            parentRelation: text(record, 'parentRelation') || null,
+            feeStatementSharedAt: text(record, 'feeStatementSharedAt') || null,
+            admissionDate: text(record, 'admissionDate', new Date().toISOString().slice(0, 10)),
+            attendanceRate: number(record, 'attendanceRate', 100),
+            studyStreakDays: Math.max(0, Math.round(number(record, 'studyStreakDays'))),
+            overallScorePercent: number(record, 'overallScorePercent'),
+            totalFee: number(record, 'totalFee'),
+            paidFee: number(record, 'paidFee'),
+            pendingFee: number(record, 'pendingFee'),
+            status: text(record, 'status', 'ACTIVE'),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.students.id })).length;
+      }
+
+      const teachers = asRecords('teachers')
+        .filter((record) => text(record, 'id') && text(record, 'fullName') && text(record, 'email'));
+      if (teachers.length) {
+        importedCounts.teachers = (await transaction.insert(schema.teachers).values(
+          teachers.map((record) => ({
+            id: text(record, 'id'),
+            userId: text(record, 'userId', text(record, 'id')),
+            fullName: text(record, 'fullName'),
+            email: text(record, 'email'),
+            phone: text(record, 'phone'),
+            avatarUrl: text(record, 'avatarUrl') || null,
+            employeeCode: text(record, 'employeeCode', `IMP-${text(record, 'id').slice(-12)}`),
+            designation: text(record, 'designation', 'Teacher'),
+            department: text(record, 'department', 'General'),
+            specialization: text(record, 'specialization', 'General'),
+            qualifications: text(record, 'qualification', text(record, 'qualifications')),
+            experienceYears: Math.max(0, Math.round(number(record, 'experienceYears'))),
+            branchName: text(record, 'branchName', 'Main Campus'),
+            assignedBranchIds: array(record, 'assignedBranchIds')
+              .filter((id): id is string => typeof id === 'string'),
+            assignedSubjectIds: array(record, 'assignedSubjectIds')
+              .filter((id): id is string => typeof id === 'string'),
+            assignedSubjects: array(record, 'assignedSubjects')
+              .filter((subject): subject is string => typeof subject === 'string'),
+            assignedBatches: array(record, 'assignedBatches')
+              .filter((batch): batch is {
+                batchId: string; batchName: string; branchName: string; subjectName: string;
+              } => typeof batch === 'object' && batch !== null &&
+                'batchId' in batch && typeof batch.batchId === 'string' &&
+                'batchName' in batch && typeof batch.batchName === 'string' &&
+                'branchName' in batch && typeof batch.branchName === 'string' &&
+                'subjectName' in batch && typeof batch.subjectName === 'string'),
+            rating: number(record, 'rating', 5),
+            joiningDate: text(record, 'joiningDate', new Date().toISOString().slice(0, 10)),
+            status: text(record, 'status', 'ACTIVE'),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.teachers.id })).length;
+      }
+
+      const parents = asRecords('parents')
+        .filter((record) => text(record, 'id') && text(record, 'userId') && text(record, 'fullName'));
+      if (parents.length) {
+        importedCounts.parents = (await transaction.insert(schema.parents).values(
+          parents.map((record) => ({
+            id: text(record, 'id'),
+            userId: text(record, 'userId'),
+            fullName: text(record, 'fullName'),
+            email: text(record, 'email'),
+            phone: text(record, 'phone'),
+            occupation: text(record, 'occupation') || null,
+            address: text(record, 'address') || null,
+            linkedStudents: array(record, 'linkedStudents')
+              .filter((linked): linked is {
+                studentId: string; enrollmentNumber: string; studentName: string;
+                batchName: string; branchName: string; attendancePercent: number; pendingFee: number;
+              } => typeof linked === 'object' && linked !== null &&
+                'studentId' in linked && typeof linked.studentId === 'string' &&
+                'enrollmentNumber' in linked && typeof linked.enrollmentNumber === 'string' &&
+                'studentName' in linked && typeof linked.studentName === 'string' &&
+                'batchName' in linked && typeof linked.batchName === 'string' &&
+                'branchName' in linked && typeof linked.branchName === 'string' &&
+                'attendancePercent' in linked && typeof linked.attendancePercent === 'number' &&
+                'pendingFee' in linked && typeof linked.pendingFee === 'number'),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.parents.id })).length;
+      }
+
+      const attendance = asRecords('attendance')
+        .filter((record) => text(record, 'id') && text(record, 'studentId'));
+      if (attendance.length) {
+        importedCounts.attendance = (await transaction.insert(schema.attendanceRecords).values(
+          attendance.map((record) => ({
+            id: text(record, 'id'),
+            studentId: text(record, 'studentId'),
+            studentName: text(record, 'studentName', 'Student'),
+            enrollmentNumber: text(record, 'enrollmentNumber'),
+            rollNumber: text(record, 'rollNumber', text(record, 'enrollmentNumber')),
+            batchId: text(record, 'batchId'),
+            batchName: text(record, 'batchName'),
+            date: text(record, 'date', new Date().toISOString().slice(0, 10)),
+            status: text(record, 'status', 'PRESENT'),
+            markedByTeacherId: text(record, 'markedByTeacherId'),
+            markedByTeacherName: text(record, 'markedByTeacherName', 'Imported'),
+            remarks: text(record, 'remarks') || null,
+          })),
+        ).onConflictDoNothing().returning({ id: schema.attendanceRecords.id })).length;
+      }
+
+      const assignments = asRecords('assignments')
+        .filter((record) => text(record, 'id') && text(record, 'title') && text(record, 'batchId'));
+      if (assignments.length) {
+        importedCounts.assignments = (await transaction.insert(schema.assignments).values(
+          assignments.map((record) => ({
+            id: text(record, 'id'),
+            title: text(record, 'title'),
+            description: text(record, 'description'),
+            subjectId: text(record, 'subjectId'),
+            subjectName: text(record, 'subjectName'),
+            batchId: text(record, 'batchId'),
+            batchName: text(record, 'batchName'),
+            assignedByTeacherName: text(record, 'assignedByTeacherName', 'Imported'),
+            dueDate: text(record, 'dueDate', new Date().toISOString().slice(0, 10)),
+            maxMarks: Math.max(1, Math.round(number(record, 'maxMarks', 100))),
+            attachmentUrl: text(record, 'attachmentUrl') || null,
+            createdAt: new Date(text(record, 'createdAt') || Date.now()),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.assignments.id })).length;
+      }
+
+      const submissions = asRecords('submissions')
+        .filter((record) => text(record, 'id') && text(record, 'assignmentId') && text(record, 'studentId'));
+      if (submissions.length) {
+        importedCounts.submissions = (await transaction.insert(schema.assignmentSubmissions).values(
+          submissions.map((record) => ({
+            id: text(record, 'id'),
+            assignmentId: text(record, 'assignmentId'),
+            studentId: text(record, 'studentId'),
+            studentName: text(record, 'studentName', 'Student'),
+            submittedAt: text(record, 'submittedAt', new Date().toISOString()),
+            attachmentUrl: text(record, 'attachmentUrl'),
+            remarks: text(record, 'remarks') || null,
+            status: text(record, 'status', 'PENDING'),
+            obtainedMarks: record.obtainedMarks == null
+              ? null
+              : number(record, 'obtainedMarks'),
+            teacherFeedback: text(record, 'teacherFeedback') || null,
+            evaluatedAt: text(record, 'evaluatedAt') || null,
+          })),
+        ).onConflictDoNothing().returning({ id: schema.assignmentSubmissions.id })).length;
+      }
+
+      const exams = asRecords('exams')
+        .filter((record) => text(record, 'id') && text(record, 'title'));
+      if (exams.length) {
+        importedCounts.exams = (await transaction.insert(schema.examinations).values(
+          exams.map((record) => ({
+            id: text(record, 'id'),
+            title: text(record, 'title'),
+            classLevel: text(record, 'classLevel'),
+            courseId: text(record, 'courseId'),
+            courseName: text(record, 'courseName', 'Course'),
+            batchIds: array(record, 'batchIds').filter((id): id is string => typeof id === 'string'),
+            batchNames: array(record, 'batchNames').filter((name): name is string => typeof name === 'string'),
+            totalQuestions: Math.max(0, Math.round(number(record, 'totalQuestions'))),
+            totalMarks: number(record, 'totalMarks'),
+            passingMarks: number(record, 'passingMarks'),
+            durationMinutes: Math.max(1, Math.round(number(record, 'durationMinutes', 45))),
+            startsAt: text(record, 'startsAt', new Date().toISOString()),
+            endsAt: text(record, 'endsAt', new Date().toISOString()),
+            status: text(record, 'status', 'LIVE'),
+            type: text(record, 'type', 'MOCK_TEST'),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.examinations.id })).length;
+        const questions = exams.flatMap((record) => array(record, 'questions')
+          .filter((question): question is Record<string, unknown> =>
+            typeof question === 'object' && question !== null && !Array.isArray(question))
+          .filter((question) => text(question, 'id') && text(question, 'questionText'))
+          .map((question) => ({
+            id: text(question, 'id'),
+            examId: text(record, 'id'),
+            subjectId: text(question, 'subjectId'),
+            subjectName: text(question, 'subjectName', 'General'),
+            chapterId: text(question, 'chapterId') || null,
+            chapterName: text(question, 'chapterName') || null,
+            questionText: text(question, 'questionText'),
+            optionsJson: array(question, 'options'),
+            explanation: text(question, 'explanation'),
+            difficulty: text(question, 'difficulty', 'MEDIUM'),
+            marks: number(question, 'marks', 1),
+            negativeMarks: number(question, 'negativeMarks', 0),
+          })));
+        if (questions.length) {
+          importedCounts.examQuestions = (await transaction.insert(schema.examQuestions).values(
+            questions,
+          ).onConflictDoNothing().returning({ id: schema.examQuestions.id })).length;
+        }
+      }
+
+      const attempts = asRecords('examAttempts')
+        .filter((record) => text(record, 'id') && text(record, 'examId') && text(record, 'studentId'));
+      if (attempts.length) {
+        importedCounts.examAttempts = (await transaction.insert(schema.examAttempts).values(
+          attempts.map((record) => ({
+            id: text(record, 'id'),
+            examId: text(record, 'examId'),
+            examTitle: text(record, 'examTitle', 'Exam'),
+            studentId: text(record, 'studentId'),
+            studentName: text(record, 'studentName', 'Student'),
+            startedAt: text(record, 'startedAt', new Date().toISOString()),
+            submittedAt: text(record, 'submittedAt', new Date().toISOString()),
+            score: number(record, 'score'),
+            totalMarks: number(record, 'totalMarks'),
+            percentage: number(record, 'percentage'),
+            rank: Math.max(1, Math.round(number(record, 'rank', 1))),
+            accuracy: number(record, 'accuracy'),
+            correctAnswersCount: Math.max(0, Math.round(number(record, 'correctAnswersCount'))),
+            incorrectAnswersCount: Math.max(0, Math.round(number(record, 'incorrectAnswersCount'))),
+            unattemptedCount: Math.max(0, Math.round(number(record, 'unattemptedCount'))),
+            answersJson: record.answers ?? [],
+          })),
+        ).onConflictDoNothing().returning({ id: schema.examAttempts.id })).length;
+      }
+
+      const feePayments = asRecords('feePayments')
+        .filter((record) => text(record, 'id') && text(record, 'receiptNumber') && text(record, 'studentId'));
+      if (feePayments.length) {
+        importedCounts.feePayments = (await transaction.insert(schema.feePayments).values(
+          feePayments.map((record) => ({
+            id: text(record, 'id'),
+            receiptNumber: text(record, 'receiptNumber'),
+            studentId: text(record, 'studentId'),
+            studentName: text(record, 'studentName', 'Student'),
+            enrollmentNumber: text(record, 'enrollmentNumber'),
+            batchName: text(record, 'batchName'),
+            amount: number(record, 'amount'),
+            feeBreakdown: array(record, 'feeBreakdown')
+              .filter((fee): fee is { label: string; amount: number } =>
+                typeof fee === 'object' && fee !== null &&
+                'label' in fee && typeof fee.label === 'string' &&
+                'amount' in fee && typeof fee.amount === 'number' &&
+                Number.isFinite(fee.amount)),
+            paymentMethod: text(record, 'paymentMethod', 'CASH'),
+            transactionReference: text(record, 'transactionReference', text(record, 'id')),
+            paymentDate: text(record, 'paymentDate', new Date().toISOString().slice(0, 10)),
+            feeType: text(record, 'feeType', 'FULL_PAYMENT'),
+            status: text(record, 'status', 'SUCCESS'),
+            invoicePdfUrl: text(record, 'invoicePdfUrl') || null,
+          })),
+        ).onConflictDoNothing().returning({ id: schema.feePayments.id })).length;
+      }
+
+      const announcements = asRecords('announcements')
+        .filter((record) => text(record, 'id') && text(record, 'title'));
+      if (announcements.length) {
+        importedCounts.announcements = (await transaction.insert(schema.announcements).values(
+          announcements.map((record) => ({
+            id: text(record, 'id'),
+            title: text(record, 'title'),
+            content: text(record, 'content'),
+            priority: text(record, 'priority', 'NORMAL'),
+            targetRoles: array(record, 'targetRoles').filter((role): role is string => typeof role === 'string'),
+            branchId: text(record, 'branchId') || null,
+            branchName: text(record, 'branchName') || null,
+            senderName: text(record, 'senderName', 'Administration'),
+            senderRole: text(record, 'senderRole', 'SUPER_ADMIN'),
+            publishedAt: text(record, 'publishedAt', new Date().toISOString()),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.announcements.id })).length;
+      }
+
+      const activityLogs = asRecords('activityLogs')
+        .filter((record) => text(record, 'id') && text(record, 'action'));
+      if (activityLogs.length) {
+        importedCounts.activityLogs = (await transaction.insert(schema.activityLogs).values(
+          activityLogs.map((record) => ({
+            id: text(record, 'id'),
+            userId: text(record, 'userId'),
+            actorName: text(record, 'userName', 'Imported'),
+            actorRole: text(record, 'userRole', 'SUPER_ADMIN'),
+            action: text(record, 'action'),
+            details: text(record, 'details'),
+            ipAddress: text(record, 'ipAddress') || null,
+            timestamp: text(record, 'timestamp', new Date().toISOString()),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.activityLogs.id })).length;
+      }
+
+      const users = asRecords('users')
+        .filter((record) => text(record, 'id') && text(record, 'email') && text(record, 'name'));
+      if (users.length) {
+        importedCounts.users = (await transaction.insert(schema.users).values(
+          users.map((record) => ({
+            id: text(record, 'id'),
+            email: text(record, 'email').toLowerCase(),
+            name: text(record, 'name'),
+            phone: text(record, 'phone') || null,
+            role: text(record, 'role', 'STUDENT'),
+            branchId: text(record, 'branchId') || null,
+            branchName: text(record, 'branchName') || null,
+            avatarUrl: text(record, 'avatarUrl') || null,
+            isActive: bool(record, 'isActive'),
+            createdAt: new Date(text(record, 'createdAt') || Date.now()),
+          })),
+        ).onConflictDoNothing().returning({ id: schema.users.id })).length;
+      }
+    });
+
+    const materials = asRecords('materials').filter(
+      (material): material is Record<string, unknown> & StudyMaterial =>
+        isStudyMaterialRecord(material),
+    );
+    if (materials.length) {
+      await updateSharedMaterials((current) => {
+        const existingIds = new Set(current.map((material) => material.id));
+        return [
+          ...current,
+          ...materials.filter((material) => !existingIds.has(material.id)),
+        ];
+      });
+      importedCounts.materials = materials.length;
+    }
+
+    res.json({ success: true, importedCounts });
+  } catch (error) {
+    console.error('Browser data import failed:', error);
+    res.status(500).json({ error: 'Could not import browser data into the shared database.' });
+  }
+});
+
 app.post('/api/support/requests', async (req: Request, res: Response) => {
   const actor = getSessionAccount(req);
   if (!actor) {
@@ -2768,38 +3446,56 @@ app.post('/api/support/requests', async (req: Request, res: Response) => {
     return;
   }
 
-  const { category, subject, message } = req.body as {
+  const { category, priority: requestPriority, subject, message, reference } = req.body as {
     category?: unknown;
+    priority?: unknown;
     subject?: unknown;
     message?: unknown;
+    reference?: unknown;
   };
   const allowedCategories = new Set(['ACCOUNT', 'COURSE', 'PAYMENT', 'TECHNICAL', 'OTHER']);
+  const allowedPriorities = new Set(['NORMAL', 'HIGH', 'URGENT']);
+  const priority = requestPriority ?? 'NORMAL';
   if (
     typeof category !== 'string' || !allowedCategories.has(category) ||
+    typeof priority !== 'string' || !allowedPriorities.has(priority) ||
     typeof subject !== 'string' || subject.trim().length < 3 || subject.trim().length > 120 ||
-    typeof message !== 'string' || message.trim().length < 10 || message.trim().length > 5000
+    subject.includes('\n') || subject.includes('\r') ||
+    typeof message !== 'string' || message.trim().length < 10 || message.trim().length > 5000 ||
+    (reference !== undefined && (
+      typeof reference !== 'string' || reference.trim().length > 150
+    ))
   ) {
-    res.status(400).json({ error: 'Choose a request category and enter a subject and message.' });
+    res.status(400).json({ error: 'Choose a category and priority, and enter a valid subject and message.' });
     return;
   }
 
+  const requestId = `LS-${randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
   try {
     await sendEmail({
       to: SUPPORT_REQUEST_EMAIL,
-      subject: `[Learning Space ${category}] ${subject.trim()}`,
+      subject: `[Learning Space ${priority} ${category}] ${subject.trim()}`,
       text: [
-        'A support request was submitted from Learning Space.',
+        `A support request was submitted from Learning Space. Reference: ${requestId}`,
         `Name: ${actor.name}`,
         `Role: ${actor.role}`,
         `Account ID: ${actor.id}`,
         `Email: ${actor.email}`,
         `Category: ${category}`,
+        `Priority: ${priority}`,
         `Subject: ${subject.trim()}`,
+        ...(typeof reference === 'string' && reference.trim()
+          ? [`Related reference: ${reference.trim()}`]
+          : []),
         '',
         message.trim(),
       ].join('\n'),
     });
-    res.status(202).json({ success: true, message: 'Your support request was sent.' });
+    res.status(202).json({
+      success: true,
+      requestId,
+      message: 'Your support request was sent.',
+    });
   } catch (error) {
     console.error('Support request email failed:', error);
     res.status(503).json({
@@ -2882,6 +3578,15 @@ app.delete('/api/admin/students/:studentId', async (req: Request, res: Response)
         .update(schema.users)
         .set({ isActive: false })
         .where(eq(schema.users.id, studentRecord.userId));
+      const parentRecords = await transaction.select().from(schema.parents);
+      for (const parent of parentRecords) {
+        const linkedStudents = parent.linkedStudents.filter((student) => student.studentId !== studentId);
+        if (linkedStudents.length !== parent.linkedStudents.length) {
+          await transaction.update(schema.parents)
+            .set({ linkedStudents })
+            .where(eq(schema.parents.id, parent.id));
+        }
+      }
     });
     for (const [sessionId, session] of authSessions) {
       if (studentAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
@@ -3030,6 +3735,14 @@ app.delete('/api/admin/teachers/:teacherId', async (req: Request, res: Response)
         await transaction
           .delete(schema.users)
           .where(eq(schema.users.id, deleted.userId));
+        const batches = await transaction.select().from(schema.batches);
+        for (const batch of batches) {
+          if (batch.teacherIds.includes(teacherId)) {
+            await transaction.update(schema.batches)
+              .set({ teacherIds: batch.teacherIds.filter((id) => id !== teacherId) })
+              .where(eq(schema.batches.id, batch.id));
+          }
+        }
       }
       return deleted;
     });
@@ -3092,6 +3805,14 @@ app.patch('/api/admin/students/:studentId/fee-statement/share', async (req: Requ
     ),
   }));
   try {
+    const updatedStudent = await db.update(schema.students)
+      .set({ feeStatementSharedAt: sharedAt })
+      .where(eq(schema.students.id, studentId))
+      .returning({ id: schema.students.id });
+    if (!updatedStudent[0]) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
     await writeAuthAccounts(updatedAccounts);
     authAccounts = updatedAccounts;
     res.json({ success: true, sharedAt });
@@ -3179,6 +3900,20 @@ app.patch('/api/admin/students/:studentId/fees', async (req: Request, res: Respo
         .where(eq(schema.students.id, studentId))
         .returning({ id: schema.students.id });
       if (updated) {
+        const parents = await transaction.select().from(schema.parents);
+        for (const parent of parents) {
+          const linkedStudents = parent.linkedStudents.map((linkedStudent) =>
+            linkedStudent.studentId === studentId
+              ? { ...linkedStudent, pendingFee }
+              : linkedStudent,
+          );
+          if (linkedStudents.some((linkedStudent, index) =>
+            linkedStudent !== parent.linkedStudents[index])) {
+            await transaction.update(schema.parents)
+              .set({ linkedStudents })
+              .where(eq(schema.parents.id, parent.id));
+          }
+        }
         await transaction.insert(schema.activityLogs).values({
           id: `log-${randomUUID()}`,
           actorName: actor.name,
@@ -3287,6 +4022,20 @@ app.post('/api/admin/students/:studentId/fees/write-off', async (req: Request, r
         .where(eq(schema.students.id, studentId))
         .returning({ id: schema.students.id });
       if (updated) {
+        const parents = await transaction.select().from(schema.parents);
+        for (const parent of parents) {
+          const linkedStudents = parent.linkedStudents.map((linkedStudent) =>
+            linkedStudent.studentId === studentId
+              ? { ...linkedStudent, pendingFee: 0 }
+              : linkedStudent,
+          );
+          if (linkedStudents.some((linkedStudent, index) =>
+            linkedStudent !== parent.linkedStudents[index])) {
+            await transaction.update(schema.parents)
+              .set({ linkedStudents })
+              .where(eq(schema.parents.id, parent.id));
+          }
+        }
         await transaction.insert(schema.activityLogs).values({
           id: `log-${randomUUID()}`,
           actorName: actor.name,
@@ -3332,14 +4081,33 @@ app.patch('/api/admin/courses/:courseId/fees', async (req: Request, res: Respons
   }
 
   const { courseId } = req.params;
-  const { feeBreakdown, courseName, classLevel } = req.body as {
+  const {
+    feeBreakdown,
+    courseName,
+    classLevel,
+    category,
+    targetExam,
+    durationMonths,
+    description,
+    isActive,
+  } = req.body as {
     feeBreakdown?: unknown;
     courseName?: unknown;
     classLevel?: unknown;
+    category?: unknown;
+    targetExam?: unknown;
+    durationMonths?: unknown;
+    description?: unknown;
+    isActive?: unknown;
   };
   if (!courseId.trim() || !isFeeBreakdown(feeBreakdown) || feeBreakdown.length === 0 ||
     typeof courseName !== 'string' || !courseName.trim() ||
-    (classLevel !== undefined && !isClassLevel(classLevel))) {
+    (classLevel !== undefined && !isClassLevel(classLevel)) ||
+    (category !== undefined && typeof category !== 'string') ||
+    (targetExam !== undefined && typeof targetExam !== 'string') ||
+    (durationMonths !== undefined && (!Number.isInteger(Number(durationMonths)) || Number(durationMonths) <= 0)) ||
+    (description !== undefined && typeof description !== 'string') ||
+    (isActive !== undefined && typeof isActive !== 'boolean')) {
     res.status(400).json({ error: 'Course details and a valid fee breakdown are required.' });
     return;
   }
@@ -3422,8 +4190,15 @@ app.patch('/api/admin/courses/:courseId/fees', async (req: Request, res: Respons
         .set({
           name: courseName.trim(),
           classLevel: isClassLevel(classLevel) ? classLevel : course.classLevel,
+          category: typeof category === 'string' ? category : course.category,
+          targetExam: typeof targetExam === 'string' ? targetExam : course.targetExam,
+          durationMonths: Number.isInteger(Number(durationMonths)) && Number(durationMonths) > 0
+            ? Number(durationMonths)
+            : course.durationMonths,
           totalFee: courseTuitionFee,
           additionalFees: courseAdditionalFees,
+          description: typeof description === 'string' ? description : course.description,
+          isActive: typeof isActive === 'boolean' ? isActive : course.isActive,
         })
         .where(eq(schema.courses.id, courseId))
         .returning({ id: schema.courses.id });
@@ -3443,9 +4218,31 @@ app.patch('/api/admin/courses/:courseId/fees', async (req: Request, res: Respons
             activeCourseStudents.map((student) => student.id),
           ));
       }
+      const pendingFeeByStudentId = new Map(
+        activeCourseStudents.map((student) => [
+          student.id,
+          Math.max(0, studentTotalFee - Number(student.paidFee || 0)),
+        ]),
+      );
+      const parentRecords = await transaction.select().from(schema.parents);
+      for (const parent of parentRecords) {
+        const linkedStudents = parent.linkedStudents.map((linkedStudent) => {
+          const pendingFee = pendingFeeByStudentId.get(linkedStudent.studentId);
+          return pendingFee === undefined ? linkedStudent : { ...linkedStudent, pendingFee };
+        });
+        if (linkedStudents.some((linkedStudent, index) =>
+          linkedStudent !== parent.linkedStudents[index])) {
+          await transaction.update(schema.parents)
+            .set({ linkedStudents })
+            .where(eq(schema.parents.id, parent.id));
+        }
+      }
       await transaction
         .update(schema.batches)
-        .set({ courseName: courseName.trim() })
+        .set({
+          courseName: courseName.trim(),
+          classLevel: isClassLevel(classLevel) ? classLevel : course.classLevel,
+        })
         .where(eq(schema.batches.courseId, courseId));
       await transaction.insert(schema.activityLogs).values({
         id: `log-${randomUUID()}`,
@@ -3920,6 +4717,49 @@ app.get('/api/users', async (_req: Request, res: Response) => {
   }
 });
 
+app.get('/api/parents', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required.' });
+    return;
+  }
+  if (actor.role !== 'PARENT' && !ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'You are not authorized to view parent profiles.' });
+    return;
+  }
+
+  try {
+    const storedParents = await db.select().from(schema.parents);
+    const profileAccounts = actor.role === 'PARENT'
+      ? [actor]
+      : authAccounts.filter((account) => account.role === 'PARENT');
+    const profiles = profileAccounts.flatMap((account) =>
+      account.profiles
+        .filter((profile) => profile.role === 'PARENT')
+        .map((profile) => profile.profile),
+    );
+    const profilesById = new Map(profiles.map((profile) => [profile.id, profile]));
+    const records = storedParents.map((parent) => ({
+      ...parent,
+      ...(profilesById.get(parent.id) ?? {}),
+      linkedStudents: profilesById.get(parent.id)?.linkedStudents ?? [],
+    }));
+
+    for (const profile of profiles) {
+      if (!records.some((record) => record.id === profile.id)) {
+        records.push(profile);
+      }
+    }
+
+    res.json(actor.role === 'PARENT'
+      ? records.filter((record) => record.userId === actor.id)
+      : records);
+  } catch (error) {
+    console.error('Parent profile fetch failed:', error);
+    res.status(500).json({ error: 'Failed to fetch parent profiles.' });
+  }
+});
+
 app.get('/api/super-admin/dashboard', async (req: Request, res: Response) => {
   if (!requireSuperAdmin(req, res)) return;
 
@@ -4263,14 +5103,21 @@ app.post(
 );
 
 app.post('/api/branches', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) return res.status(401).json({ error: 'Sign in is required.' });
+  if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'INSTITUTE_ADMIN') {
+    return res.status(403).json({ error: 'Only institute administrators can create branches.' });
+  }
   try {
-    const { name, code, city, address, phone, email, branchAdminName } = req.body;
+    const {
+      id, name, code, city, address, phone, email, branchAdminName, isActive, createdAt,
+    } = req.body;
     if (!name || !code || !city) {
       return res.status(400).json({ error: 'Branch name, unique code, and city are required' });
     }
 
     const created = await db.insert(schema.branches).values({
-      id: `branch-${Date.now()}`,
+      id: typeof id === 'string' && id.trim() ? id.trim() : `branch-${Date.now()}`,
       instituteId: 'inst-001',
       name,
       code: code.toUpperCase(),
@@ -4280,7 +5127,8 @@ app.post('/api/branches', async (req: Request, res: Response) => {
       email: email || `branch.${code.toLowerCase()}@learning-space.edu`,
       branchAdminName: branchAdminName || 'Branch Administrator',
       activeRevenue: 0,
-      isActive: true,
+      isActive: typeof isActive === 'boolean' ? isActive : true,
+      ...(typeof createdAt === 'string' ? { createdAt: new Date(createdAt) } : {}),
     }).returning();
 
     res.status(201).json(created[0]);
@@ -4291,6 +5139,11 @@ app.post('/api/branches', async (req: Request, res: Response) => {
 });
 
 app.delete('/api/branches/:id', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) return res.status(401).json({ error: 'Sign in is required.' });
+  if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'INSTITUTE_ADMIN') {
+    return res.status(403).json({ error: 'Only institute administrators can delete branches.' });
+  }
   try {
     const { id } = req.params;
     await db.delete(schema.branches).where(eq(schema.branches.id, id));
@@ -4311,21 +5164,52 @@ app.get('/api/courses', async (_req: Request, res: Response) => {
 });
 
 app.post('/api/courses', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) return res.status(401).json({ error: 'Sign in is required.' });
+  if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'INSTITUTE_ADMIN') {
+    return res.status(403).json({ error: 'Only institute administrators can create courses.' });
+  }
   try {
-    const { name, code, targetExam, durationMonths, totalFee, description } = req.body;
+    const {
+      id, name, code, category, classLevel, targetExam, durationMonths,
+      totalFee, additionalFees, description, isActive,
+    } = req.body;
+    if (typeof name !== 'string' || !name.trim()) {
+      return res.status(400).json({ error: 'Course name is required.' });
+    }
     const created = await db.insert(schema.courses).values({
-      id: `course-${Date.now()}`,
-      name,
-      code: (code || name.substring(0, 8)).toUpperCase(),
+      id: typeof id === 'string' && id.trim() ? id.trim() : `course-${Date.now()}`,
+      name: name.trim(),
+      code: (typeof code === 'string' && code.trim() ? code : name.substring(0, 8)).toUpperCase(),
+      category: typeof category === 'string' ? category : 'Foundation',
+      classLevel: typeof classLevel === 'string' ? classLevel : '',
       targetExam: targetExam || 'Competitive Exam',
       durationMonths: Number(durationMonths) || 12,
       totalFee: Number(totalFee) || 120000,
+      additionalFees: Array.isArray(additionalFees) ? additionalFees : [],
       description: description || 'Comprehensive academic program',
-      isActive: true,
+      isActive: typeof isActive === 'boolean' ? isActive : true,
     }).returning();
     res.status(201).json(created[0]);
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to create course' });
+  }
+});
+
+app.delete('/api/courses/:id', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) return res.status(401).json({ error: 'Sign in is required.' });
+  if (actor.role !== 'SUPER_ADMIN' && actor.role !== 'INSTITUTE_ADMIN') {
+    return res.status(403).json({ error: 'Only institute administrators can delete courses.' });
+  }
+  try {
+    const deleted = await db.delete(schema.courses)
+      .where(eq(schema.courses.id, req.params.id)).returning({ id: schema.courses.id });
+    if (!deleted[0]) return res.status(404).json({ error: 'Course not found.' });
+    res.json({ success: true, deletedId: req.params.id });
+  } catch (err: any) {
+    console.error('Delete course error:', err);
+    res.status(500).json({ error: 'Failed to delete course' });
   }
 });
 
@@ -4341,14 +5225,16 @@ app.get('/api/subjects', async (_req: Request, res: Response) => {
 
 app.post('/api/subjects', async (req: Request, res: Response) => {
   try {
-    const { name, code, courseId, colorCode, iconName } = req.body;
+    const { id, name, code, courseId, colorCode, iconName, description, totalChapters } = req.body;
     const created = await db.insert(schema.subjects).values({
-      id: `subj-${Date.now()}`,
+      id: typeof id === 'string' && id.trim() ? id.trim() : `subj-${Date.now()}`,
       name,
       code: (code || name.substring(0, 4)).toUpperCase(),
       courseId: courseId || 'course-01',
       colorCode: colorCode || '#2563EB',
       iconName: iconName || 'BookOpen',
+      description: typeof description === 'string' ? description : '',
+      totalChapters: Number.isInteger(Number(totalChapters)) ? Number(totalChapters) : 0,
     }).returning();
     res.status(201).json(created[0]);
   } catch (err: any) {
@@ -4362,6 +5248,34 @@ app.get('/api/chapters', async (_req: Request, res: Response) => {
     res.json(records);
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to fetch chapters' });
+  }
+});
+
+app.post('/api/chapters', async (req: Request, res: Response) => {
+  try {
+    const { id, subjectId, name, title, chapterNumber, totalLectures, description,
+      estimatedHours, totalNotes, isCompleted } = req.body ?? {};
+    if (typeof subjectId !== 'string' || !subjectId.trim() ||
+        !Number.isInteger(Number(chapterNumber)) || Number(chapterNumber) < 1) {
+      return res.status(400).json({ error: 'A subject and positive chapter number are required.' });
+    }
+    const created = await db.insert(schema.chapters).values({
+      id: typeof id === 'string' && id.trim() ? id.trim() : `chapter-${randomUUID()}`,
+      subjectId: subjectId.trim(),
+      name: typeof title === 'string' && title.trim()
+        ? title.trim()
+        : (typeof name === 'string' ? name.trim() : ''),
+      chapterNumber: Number(chapterNumber),
+      totalLectures: Math.max(0, Math.round(Number(totalLectures) || 0)),
+      description: typeof description === 'string' ? description : '',
+      estimatedHours: Math.max(0, Math.round(Number(estimatedHours) || 0)),
+      totalNotes: Math.max(0, Math.round(Number(totalNotes) || 0)),
+      isCompleted: typeof isCompleted === 'boolean' ? isCompleted : false,
+    }).returning();
+    res.status(201).json(created[0]);
+  } catch (error) {
+    console.error('Create chapter error:', error);
+    res.status(500).json({ error: 'Failed to create chapter' });
   }
 });
 
@@ -4502,14 +5416,23 @@ app.post('/api/timetable', async (req: Request, res: Response) => {
     }
 
     const created = await db.insert(schema.timetableSlots).values({
-      id: `live-${randomUUID()}`,
+      id: typeof req.body.id === 'string' && req.body.id.trim()
+        ? req.body.id.trim()
+        : `live-${randomUUID()}`,
       batchId,
+      batchName: batch.name,
       dayOfWeek,
       startTime,
       endTime,
       subjectName: subjectName.trim(),
+      subjectId: typeof req.body.subjectId === 'string' ? req.body.subjectId : '',
+      teacherId: actor.role === 'TEACHER'
+        ? actor.id
+        : (typeof req.body.teacherId === 'string' ? req.body.teacherId : ''),
       teacherName,
       room: meetUrl.toString(),
+      isLiveClass: true,
+      liveClassUrl: meetUrl.toString(),
     }).returning();
 
     res.status(201).json({
@@ -4567,15 +5490,22 @@ app.post('/api/batches', async (req: Request, res: Response) => {
 
   try {
     const {
+      id,
       name,
       code,
       branchId,
       branchName,
       courseId,
       courseName,
+      classLevel,
+      academicYear,
+      startDate,
+      endDate,
+      teacherIds,
       roomNumber,
       timing,
       maxCapacity,
+      status,
     } = req.body ?? {};
 
     if (typeof name !== 'string' || !name.trim()) {
@@ -4605,7 +5535,7 @@ app.post('/api/batches', async (req: Request, res: Response) => {
     }
 
     const created = await db.insert(schema.batches).values({
-      id: `batch-${randomUUID()}`,
+      id: typeof id === 'string' && id.trim() ? id.trim() : `batch-${randomUUID()}`,
       name: name.trim(),
       code: (typeof code === 'string' && code.trim()
         ? code.trim()
@@ -4618,6 +5548,13 @@ app.post('/api/batches', async (req: Request, res: Response) => {
       courseName: typeof courseName === 'string' && courseName.trim()
         ? courseName.trim()
         : 'NEET Masterclass',
+      classLevel: typeof classLevel === 'string' ? classLevel : '',
+      academicYear: typeof academicYear === 'string' ? academicYear : '',
+      startDate: typeof startDate === 'string' ? startDate : '',
+      endDate: typeof endDate === 'string' ? endDate : '',
+      teacherIds: Array.isArray(teacherIds)
+        ? teacherIds.filter((teacherId: unknown): teacherId is string => typeof teacherId === 'string')
+        : [],
       roomNumber: typeof roomNumber === 'string' && roomNumber.trim()
         ? roomNumber.trim()
         : 'Hall 101',
@@ -4625,13 +5562,71 @@ app.post('/api/batches', async (req: Request, res: Response) => {
         ? timing.trim()
         : '09:00 AM - 02:00 PM',
       maxCapacity: parsedCapacity,
-      status: 'ONGOING',
+      status: typeof status === 'string' ? status : 'ONGOING',
     }).returning();
 
     res.status(201).json(created[0]);
   } catch (err: any) {
     console.error('Create batch error:', err);
     res.status(500).json({ error: 'Failed to schedule batch' });
+  }
+});
+
+app.patch('/api/batches/:id', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) return res.status(401).json({ error: 'Sign in is required.' });
+  if (!ADMIN_ROLES.has(actor.role)) return res.status(403).json({ error: 'Only administrators can update batches.' });
+  try {
+    const [existing] = await db.select().from(schema.batches)
+      .where(eq(schema.batches.id, req.params.id)).limit(1);
+    if (!existing || (actor.role === 'BRANCH_ADMIN' && existing.branchId !== actor.branchId)) {
+      return res.status(404).json({ error: 'Batch not found.' });
+    }
+    const input = req.body ?? {};
+    const updated = await db.update(schema.batches).set({
+      ...(typeof input.name === 'string' ? { name: input.name.trim() } : {}),
+      ...(typeof input.code === 'string' ? { code: input.code.trim().toUpperCase() } : {}),
+      ...(typeof input.branchId === 'string' && actor.role !== 'BRANCH_ADMIN' ? { branchId: input.branchId } : {}),
+      ...(typeof input.branchName === 'string' && actor.role !== 'BRANCH_ADMIN' ? { branchName: input.branchName } : {}),
+      ...(typeof input.courseId === 'string' ? { courseId: input.courseId } : {}),
+      ...(typeof input.courseName === 'string' ? { courseName: input.courseName } : {}),
+      ...(typeof input.classLevel === 'string' ? { classLevel: input.classLevel } : {}),
+      ...(typeof input.academicYear === 'string' ? { academicYear: input.academicYear } : {}),
+      ...(typeof input.startDate === 'string' ? { startDate: input.startDate } : {}),
+      ...(typeof input.endDate === 'string' ? { endDate: input.endDate } : {}),
+      ...(Array.isArray(input.teacherIds) ? { teacherIds: input.teacherIds } : {}),
+      ...(typeof input.roomNumber === 'string' ? { roomNumber: input.roomNumber } : {}),
+      ...(typeof input.timing === 'string' ? { timing: input.timing } : {}),
+      ...(Number.isInteger(Number(input.maxCapacity)) && Number(input.maxCapacity) > 0
+        ? { maxCapacity: Number(input.maxCapacity) }
+        : {}),
+      ...(typeof input.status === 'string' ? { status: input.status } : {}),
+    }).where(eq(schema.batches.id, req.params.id)).returning();
+    if (!updated[0]) return res.status(404).json({ error: 'Batch not found.' });
+    res.json(updated[0]);
+  } catch (err: any) {
+    console.error('Update batch error:', err);
+    res.status(500).json({ error: 'Failed to update batch' });
+  }
+});
+
+app.delete('/api/batches/:id', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) return res.status(401).json({ error: 'Sign in is required.' });
+  if (!ADMIN_ROLES.has(actor.role)) return res.status(403).json({ error: 'Only administrators can delete batches.' });
+  try {
+    const [existing] = await db.select().from(schema.batches)
+      .where(eq(schema.batches.id, req.params.id)).limit(1);
+    if (!existing || (actor.role === 'BRANCH_ADMIN' && existing.branchId !== actor.branchId)) {
+      return res.status(404).json({ error: 'Batch not found.' });
+    }
+    const deleted = await db.delete(schema.batches)
+      .where(eq(schema.batches.id, req.params.id)).returning({ id: schema.batches.id });
+    if (!deleted[0]) return res.status(404).json({ error: 'Batch not found.' });
+    res.json({ success: true, deletedId: req.params.id });
+  } catch (err: any) {
+    console.error('Delete batch error:', err);
+    res.status(500).json({ error: 'Failed to delete batch' });
   }
 });
 // 6. Student Roster & Admissions
@@ -4997,11 +5992,13 @@ app.post('/api/attendance/batch', async (req: Request, res: Response) => {
         id: randomUUID(),
         studentId: student.id,
         studentName: student.fullName,
+        enrollmentNumber: student.enrollmentNumber,
         rollNumber: student.rollNumber,
         batchId: batch.id,
         batchName: batch.name,
         date: today,
         status: item.status || 'PRESENT',
+        markedByTeacherId: actor.role === 'TEACHER' ? actor.id : '',
         markedByTeacherName: actor.name,
         remarks: typeof item.remarks === 'string' ? item.remarks : null,
       }).returning();
@@ -5268,7 +6265,7 @@ app.post('/api/assignments', async (req: Request, res: Response) => {
     }
 
     const {
-      title, description, subjectName, batchId, dueDate, maxMarks,
+      id, title, description, subjectId, subjectName, batchId, dueDate, maxMarks, attachmentUrl,
     } = req.body;
 
     if (typeof title !== 'string' || !title.trim() ||
@@ -5295,15 +6292,19 @@ app.post('/api/assignments', async (req: Request, res: Response) => {
     }
 
     const created = await db.insert(schema.assignments).values({
-      id: randomUUID(),
+      id: typeof id === 'string' && id.trim() ? id.trim() : randomUUID(),
       title: title.trim(),
       description: typeof description === 'string' ? description : '',
+      subjectId: typeof subjectId === 'string' ? subjectId : '',
       subjectName: subjectName.trim(),
       batchId: batch.id,
       batchName: batch.name,
       assignedByTeacherName: actor.name,
       dueDate: dueDate.trim(),
       maxMarks: Number(maxMarks),
+      attachmentUrl: typeof attachmentUrl === 'string' && attachmentUrl.trim()
+        ? attachmentUrl.trim()
+        : null,
     }).returning();
 
     res.status(201).json(created[0]);
@@ -5542,8 +6543,8 @@ app.post('/api/exams', async (req: Request, res: Response) => {
     }
 
     const {
-      title, courseName, batchNames, totalQuestions,
-      totalMarks, passingMarks, durationMinutes, questions,
+      id, title, classLevel, courseId, courseName, batchIds, batchNames, totalMarks,
+      passingMarks, durationMinutes, startsAt, endsAt, status, type, questions,
     } = req.body;
 
     if (typeof title !== 'string' || !title.trim() ||
@@ -5596,23 +6597,33 @@ app.post('/api/exams', async (req: Request, res: Response) => {
       }
     }
 
-    const examId = `exam-${randomUUID()}`;
+    const examId = typeof id === 'string' && id.trim() ? id.trim() : `exam-${randomUUID()}`;
+    const normalizedBatchIds = Array.isArray(batchIds)
+      ? batchIds.filter((batchId: unknown): batchId is string => typeof batchId === 'string')
+      : allBatches
+          .filter((batch) => normalizedBatchNames.includes(batch.name))
+          .map((batch) => batch.id);
 
     const created = await db.insert(schema.examinations).values({
       id: examId,
       title: title.trim(),
+      classLevel: typeof classLevel === 'string' ? classLevel : '',
+      courseId: typeof courseId === 'string' ? courseId : '',
       courseName: typeof courseName === 'string' && courseName.trim()
         ? courseName.trim()
         : 'Course',
+      batchIds: normalizedBatchIds,
       batchNames: normalizedBatchNames,
       totalQuestions: questions.length,
       totalMarks: parsedTotalMarks,
       passingMarks: parsedPassingMarks,
       durationMinutes: parsedDuration,
-      startsAt: new Date().toISOString(),
-      endsAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      status: 'LIVE',
-      type: 'MOCK_TEST',
+      startsAt: typeof startsAt === 'string' ? startsAt : new Date().toISOString(),
+      endsAt: typeof endsAt === 'string' ? endsAt : new Date(Date.now() + 30 * 86400000).toISOString(),
+      status: status === 'SCHEDULED' || status === 'COMPLETED' ? status : 'LIVE',
+      type: type === 'UNIT_TEST' || type === 'TERM_EXAM' || type === 'PRACTICE'
+        ? type
+        : 'MOCK_TEST',
     }).returning();
 
     for (const question of questions) {
@@ -5621,9 +6632,12 @@ app.post('/api/exams', async (req: Request, res: Response) => {
           ? question.id
           : `question-${randomUUID()}`,
         examId,
+          subjectId: typeof question.subjectId === 'string' ? question.subjectId : '',
         subjectName: typeof question.subjectName === 'string'
           ? question.subjectName
           : 'General',
+          chapterId: typeof question.chapterId === 'string' ? question.chapterId : null,
+          chapterName: typeof question.chapterName === 'string' ? question.chapterName : null,
         questionText: question.questionText.trim(),
         optionsJson: question.options,
         explanation: typeof question.explanation === 'string'
@@ -5769,12 +6783,23 @@ app.post('/api/exams/submit', async (req: Request, res: Response) => {
     let correctCount = 0;
     let incorrectCount = 0;
     let unattemptedCount = 0;
+    const answerDetails: Array<{
+      questionId: string;
+      selectedOptionId?: string;
+      isCorrect: boolean;
+      timeSpentSeconds: number;
+    }> = [];
 
     for (const question of questions) {
       const selected = answers[question.id];
 
       if (selected == null || selected === '') {
         unattemptedCount++;
+        answerDetails.push({
+          questionId: question.id,
+          isCorrect: false,
+          timeSpentSeconds: 0,
+        });
         continue;
       }
 
@@ -5792,9 +6817,21 @@ app.post('/api/exams/submit', async (req: Request, res: Response) => {
       if (correctOption && correctOption.id === selected) {
         score += question.marks;
         correctCount++;
+        answerDetails.push({
+          questionId: question.id,
+          selectedOptionId: selected,
+          isCorrect: true,
+          timeSpentSeconds: 0,
+        });
       } else {
         score -= question.negativeMarks;
         incorrectCount++;
+        answerDetails.push({
+          questionId: question.id,
+          selectedOptionId: selected,
+          isCorrect: false,
+          timeSpentSeconds: 0,
+        });
       }
     }
 
@@ -5827,7 +6864,7 @@ app.post('/api/exams/submit', async (req: Request, res: Response) => {
       correctAnswersCount: correctCount,
       incorrectAnswersCount: incorrectCount,
       unattemptedCount,
-      answersJson: answers,
+      answersJson: answerDetails,
     }).returning();
 
     res.status(201).json(attempt[0]);
@@ -5892,7 +6929,11 @@ app.post('/api/fees/collect', async (req: Request, res: Response) => {
       return;
     }
 
-    const { studentId, amount, paymentMethod, feeType } = req.body;
+    const {
+      id, receiptNumber: suppliedReceiptNumber, studentId, amount, paymentMethod,
+      feeType, feeBreakdown, transactionReference: suppliedTransactionReference,
+      paymentDate, invoicePdfUrl,
+    } = req.body;
     const paymentAmount = Number(amount);
 
     if (typeof studentId !== 'string' || !studentId.trim() ||
@@ -5922,32 +6963,52 @@ app.post('/api/fees/collect', async (req: Request, res: Response) => {
       return;
     }
 
-    const receiptNumber =
-      `HS-REC-${new Date().getFullYear()}-${randomUUID().slice(0, 8).toUpperCase()}`;
-
-    const record = await db.insert(schema.feePayments).values({
-      id: `pay-${randomUUID()}`,
-      receiptNumber,
-      studentId: student.id,
-      studentName: student.fullName,
-      enrollmentNumber: student.enrollmentNumber,
-      batchName: student.batchName,
-      amount: paymentAmount,
-      paymentMethod: paymentMethod.trim(),
-      transactionReference: `TXN-${randomUUID().slice(0, 12).toUpperCase()}`,
-      paymentDate: new Date().toISOString().split('T')[0],
-      feeType: feeType.trim(),
-      status: 'SUCCESS',
-    }).returning();
+    const receiptNumber = typeof suppliedReceiptNumber === 'string' && suppliedReceiptNumber.trim()
+      ? suppliedReceiptNumber.trim()
+      : `HS-REC-${new Date().getFullYear()}-${randomUUID().slice(0, 8).toUpperCase()}`;
 
     const newPaid = Number(student.paidFee || 0) + paymentAmount;
     const newPending = Math.max(0, Number(student.totalFee || 0) - newPaid);
+    const savedPayment = await db.transaction(async (transaction) => {
+      const [created] = await transaction.insert(schema.feePayments).values({
+        id: typeof id === 'string' && id.trim() ? id.trim() : `pay-${randomUUID()}`,
+        receiptNumber,
+        studentId: student.id,
+        studentName: student.fullName,
+        enrollmentNumber: student.enrollmentNumber,
+        batchName: student.batchName,
+        amount: paymentAmount,
+        feeBreakdown: Array.isArray(feeBreakdown) ? feeBreakdown : [],
+        paymentMethod: paymentMethod.trim(),
+        transactionReference: typeof suppliedTransactionReference === 'string' && suppliedTransactionReference.trim()
+          ? suppliedTransactionReference.trim()
+          : `TXN-${randomUUID().slice(0, 12).toUpperCase()}`,
+        paymentDate: typeof paymentDate === 'string' ? paymentDate : new Date().toISOString().split('T')[0],
+        feeType: feeType.trim(),
+        status: 'SUCCESS',
+        invoicePdfUrl: typeof invoicePdfUrl === 'string' ? invoicePdfUrl : null,
+      }).returning();
+      await transaction.update(schema.students)
+        .set({ paidFee: newPaid, pendingFee: newPending })
+        .where(eq(schema.students.id, student.id));
+      const parents = await transaction.select().from(schema.parents);
+      for (const parent of parents) {
+        const linkedStudents = parent.linkedStudents.map((linkedStudent) =>
+          linkedStudent.studentId === student.id
+            ? { ...linkedStudent, pendingFee: newPending }
+            : linkedStudent,
+        );
+        if (linkedStudents.some((linkedStudent, index) =>
+          linkedStudent !== parent.linkedStudents[index])) {
+          await transaction.update(schema.parents)
+            .set({ linkedStudents })
+            .where(eq(schema.parents.id, parent.id));
+        }
+      }
+      return created;
+    });
 
-    await db.update(schema.students)
-      .set({ paidFee: newPaid, pendingFee: newPending })
-      .where(eq(schema.students.id, student.id));
-
-    res.status(201).json(record[0]);
+    res.status(201).json(savedPayment);
   } catch (err: any) {
     console.error('Collect fee error:', err);
     res.status(500).json({ error: 'Failed to process fee transaction' });
@@ -5964,16 +7025,21 @@ app.get('/api/announcements', async (_req: Request, res: Response) => {
 
 app.post('/api/announcements', async (req: Request, res: Response) => {
   try {
-    const { title, content, priority, targetRoles, senderName, senderRole } = req.body;
+    const {
+      id, title, content, priority, targetRoles, branchId, branchName,
+      senderName, senderRole, publishedAt,
+    } = req.body;
     const created = await db.insert(schema.announcements).values({
-      id: `ann-${Date.now()}`,
+      id: typeof id === 'string' && id.trim() ? id.trim() : `ann-${Date.now()}`,
       title,
       content,
       priority: priority || 'HIGH',
       targetRoles: Array.isArray(targetRoles) ? targetRoles : ['ALL'],
+      branchId: typeof branchId === 'string' ? branchId : null,
+      branchName: typeof branchName === 'string' ? branchName : null,
       senderName: senderName || 'Administration',
       senderRole: senderRole || 'Super Admin',
-      publishedAt: new Date().toISOString(),
+      publishedAt: typeof publishedAt === 'string' ? publishedAt : new Date().toISOString(),
     }).returning();
     res.status(201).json(created[0]);
   } catch (err: any) {
@@ -5993,15 +7059,16 @@ app.get('/api/audit-logs', async (_req: Request, res: Response) => {
 
 app.post('/api/audit-logs', async (req: Request, res: Response) => {
   try {
-    const { actorName, actorRole, action, details, ipAddress } = req.body;
+    const { id, userId, actorName, actorRole, action, details, ipAddress, timestamp } = req.body;
     const created = await db.insert(schema.activityLogs).values({
-      id: `log-${Date.now()}`,
+      id: typeof id === 'string' && id.trim() ? id.trim() : `log-${Date.now()}`,
+      userId: typeof userId === 'string' ? userId : '',
       actorName: actorName || 'System',
       actorRole: actorRole || 'SUPER_ADMIN',
       action,
       details,
       ipAddress: ipAddress || '127.0.0.1',
-      timestamp: new Date().toISOString(),
+      timestamp: typeof timestamp === 'string' ? timestamp : new Date().toISOString(),
     }).returning();
     res.status(201).json(created[0]);
   } catch (err: any) {

@@ -22,6 +22,20 @@
       "when": 1796976890264,
       "tag": "0002_lucky_la_nuit",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796984268442,
+      "tag": "0003_polite_pretty_boy",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796984268443,
+      "tag": "0004_syllabus_metadata",
+      "breakpoints": true
     }
   ]
 }

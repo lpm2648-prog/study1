@@ -69,6 +69,7 @@ interface HighStudyContextType {
   currentUser: User;
   currentRole: UserRole;
   isLoading: boolean;
+  syncError: string | null;
 
   // Actions
   refreshData: () => Promise<void>;
@@ -168,6 +169,9 @@ interface CredentialAccountInput {
 }
 
 const LOCAL_DATA_KEY = 'highstudy.local-data.v1';
+const LOCAL_DATA_BACKUP_KEY = 'highstudy.local-data.backup.v1';
+const LOCAL_DATA_IMPORT_KEY = 'highstudy.local-data.import.v1';
+const LOCAL_DATA_IMPORT_PENDING_KEY = 'highstudy.local-data.import.pending.v1';
 
 const emptyLocalData = (): LocalData => ({
   branches: [],
@@ -279,6 +283,121 @@ const getResponseError = (payload: unknown, fallback: string): string => {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const stringField = (
+  record: Record<string, unknown>,
+  key: string,
+  fallback = '',
+): string => typeof record[key] === 'string' ? record[key] as string : fallback;
+
+const numberField = (
+  record: Record<string, unknown>,
+  key: string,
+  fallback = 0,
+): number => {
+  const value = record[key];
+  return typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : typeof value === 'string' && Number.isFinite(Number(value))
+      ? Number(value)
+      : fallback;
+};
+
+const stringArrayField = (record: Record<string, unknown>, key: string): string[] =>
+  Array.isArray(record[key])
+    ? record[key].filter((value): value is string => typeof value === 'string')
+    : [];
+
+const requestApiJson = async <T,>(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+): Promise<T> => {
+  const response = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(getResponseError(payload, `API request failed (HTTP ${response.status}).`));
+  }
+  return payload as T;
+};
+
+const fetchApiCollection = async <T,>(path: string): Promise<T[]> => {
+  const payload = await requestApiJson<unknown>(path);
+  if (!Array.isArray(payload)) {
+    throw new Error(`The server returned invalid list data for ${path}.`);
+  }
+  return payload as T[];
+};
+
+const importLocalDataOnce = async (data: LocalData): Promise<void> => {
+  if (typeof window === 'undefined') {
+    return;
+  }
+
+  const importMarker = window.localStorage.getItem(LOCAL_DATA_IMPORT_KEY);
+  if (importMarker && importMarker !== 'empty') return;
+
+  const hasData = Object.values(data).some((records) => records.length > 0);
+  if (!hasData) {
+    window.localStorage.setItem(LOCAL_DATA_IMPORT_KEY, 'empty');
+    return;
+  }
+  if (importMarker === 'empty') {
+    window.localStorage.removeItem(LOCAL_DATA_IMPORT_KEY);
+  }
+
+  const migrationId =
+    window.localStorage.getItem(LOCAL_DATA_IMPORT_PENDING_KEY) ??
+    crypto.randomUUID();
+  window.localStorage.setItem(LOCAL_DATA_IMPORT_PENDING_KEY, migrationId);
+  const result = await requestApiJson<{ success?: unknown }>(
+    '/api/admin/data/import',
+    'POST',
+    { migrationId, data },
+  );
+  if (result.success !== true) {
+    throw new Error('The server did not confirm the browser data import.');
+  }
+
+  const serialized = window.localStorage.getItem(LOCAL_DATA_KEY);
+  if (serialized && !window.localStorage.getItem(LOCAL_DATA_BACKUP_KEY)) {
+    window.localStorage.setItem(LOCAL_DATA_BACKUP_KEY, serialized);
+  }
+  window.localStorage.setItem(LOCAL_DATA_IMPORT_KEY, migrationId);
+  window.localStorage.removeItem(LOCAL_DATA_IMPORT_PENDING_KEY);
+};
+
+const mergeById = <T extends { id: string }>(remote: T[], cached: T[]): T[] => {
+  const cachedById = new Map(cached.map((record) => [record.id, record]));
+  return remote.map((record) => ({ ...cachedById.get(record.id), ...record }));
+};
+
+const mergeServerData = (server: Partial<LocalData>, cached: LocalData): LocalData => ({
+  branches: server.branches ? mergeById(server.branches, cached.branches) : cached.branches,
+  courses: server.courses ? mergeById(server.courses, cached.courses) : cached.courses,
+  subjects: server.subjects ? mergeById(server.subjects, cached.subjects) : cached.subjects,
+  chapters: server.chapters ? mergeById(server.chapters, cached.chapters) : cached.chapters,
+  batches: server.batches ? mergeById(server.batches, cached.batches) : cached.batches,
+  students: server.students ? mergeById(server.students, cached.students) : cached.students,
+  teachers: server.teachers ? mergeById(server.teachers, cached.teachers) : cached.teachers,
+  parents: server.parents ? mergeById(server.parents, cached.parents) : cached.parents,
+  attendance: server.attendance ? mergeById(server.attendance, cached.attendance) : cached.attendance,
+  materials: server.materials ? mergeById(server.materials, cached.materials) : cached.materials,
+  assignments: server.assignments ? mergeById(server.assignments, cached.assignments) : cached.assignments,
+  submissions: server.submissions ? mergeById(server.submissions, cached.submissions) : cached.submissions,
+  exams: server.exams ? mergeById(server.exams, cached.exams) : cached.exams,
+  examAttempts: server.examAttempts ? mergeById(server.examAttempts, cached.examAttempts) : cached.examAttempts,
+  feePayments: server.feePayments ? mergeById(server.feePayments, cached.feePayments) : cached.feePayments,
+  announcements: server.announcements ? mergeById(server.announcements, cached.announcements) : cached.announcements,
+  activityLogs: server.activityLogs ? mergeById(server.activityLogs, cached.activityLogs) : cached.activityLogs,
+  timetable: server.timetable ? mergeById(server.timetable, cached.timetable) : cached.timetable,
+  users: server.users ? mergeById(server.users, cached.users) : cached.users,
+});
 
 const normalizeExamination = (value: unknown): Examination => {
   if (!isRecord(value)) throw new Error('The server returned invalid examination data.');
@@ -589,11 +708,12 @@ const saveCourseFeeSettings = async (
   feeBreakdown: FeeComponent[],
   courseName: string,
   classLevel?: Course['classLevel'],
+  details?: Partial<Course>,
 ): Promise<void> => {
   const response = await fetch(`/api/admin/courses/${encodeURIComponent(courseId)}/fees`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ feeBreakdown, courseName, classLevel }),
+    body: JSON.stringify({ feeBreakdown, courseName, classLevel, ...details }),
   });
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
@@ -610,6 +730,7 @@ export const HighStudyProvider: React.FC<{
   const dataRef = useRef(data);
   const currentRole = user.role;
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [questionTeachers, setQuestionTeachers] = useState<QuestionTeacherOption[]>([]);
   const [studentTeacherQuestions, setStudentTeacherQuestions] = useState<StudentTeacherQuestion[]>([]);
 
@@ -638,40 +759,475 @@ export const HighStudyProvider: React.FC<{
   const refreshData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const stored = mergeAuthProfiles(readLocalData(), initialProfiles);
-      let materials = stored.materials;
-      let exams = stored.exams;
-      let timetable = stored.timetable;
+      const localData = readLocalData();
+      const migrationErrors: string[] = [];
+      if (currentRole === 'SUPER_ADMIN') {
+        try {
+          await importLocalDataOnce(localData);
+        } catch (error) {
+          console.error('Browser data migration failed:', error);
+          migrationErrors.push(`Browser data migration: ${String(error)}`);
+        }
+      }
 
-      try {
-        timetable = await fetchTimetable();
-      } catch (error) {
-        console.error(
-          "Failed to load the server timetable; retaining the browser's saved copy:",
-          error,
+      const requests: Array<{ label: string; load: Promise<Partial<LocalData>> }> = [
+        {
+          label: 'branches',
+          load: fetchApiCollection<Record<string, unknown>>('/api/branches').then((rows) => ({
+            branches: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              name: stringField(row, 'name'),
+              code: stringField(row, 'code'),
+              city: stringField(row, 'city'),
+              address: stringField(row, 'address'),
+              phone: stringField(row, 'phone'),
+              email: stringField(row, 'email'),
+              branchAdminName: stringField(row, 'branchAdminName') || undefined,
+              totalStudents: numberField(row, 'totalStudents'),
+              totalTeachers: numberField(row, 'totalTeachers'),
+              totalBatches: numberField(row, 'totalBatches'),
+              activeRevenue: numberField(row, 'activeRevenue'),
+              isActive: row.isActive !== false,
+              createdAt: stringField(row, 'createdAt', new Date().toISOString()),
+            })),
+          })),
+        },
+        {
+          label: 'courses',
+          load: fetchApiCollection<Record<string, unknown>>('/api/courses').then((rows) => ({
+            courses: rows.map((row) => {
+              const storedCategory = stringField(row, 'category');
+              const category: Course['category'] =
+                ['Engineering', 'Medical', 'Foundation', 'Boards', 'Commerce'].includes(storedCategory)
+                  ? storedCategory as Course['category']
+                  : /neet|medical/i.test(`${row.name} ${row.targetExam}`)
+                    ? 'Medical'
+                    : /jee|engineering/i.test(`${row.name} ${row.targetExam}`)
+                      ? 'Engineering'
+                      : 'Foundation';
+              return {
+                id: stringField(row, 'id'),
+                name: stringField(row, 'name'),
+                code: stringField(row, 'code'),
+                category,
+                classLevel: stringField(row, 'classLevel') as Course['classLevel'],
+                description: stringField(row, 'description'),
+                durationMonths: numberField(row, 'durationMonths'),
+                targetExam: stringField(row, 'targetExam'),
+                totalFee: numberField(row, 'totalFee'),
+                additionalFees: Array.isArray(row.additionalFees)
+                  ? row.additionalFees.filter(isRecord).flatMap((fee) =>
+                      typeof fee.label === 'string' && typeof fee.amount === 'number'
+                        ? [{ label: fee.label, amount: fee.amount }]
+                        : [])
+                  : [],
+                isActive: row.isActive !== false,
+                subjectCount: numberField(row, 'subjectCount'),
+                batchCount: numberField(row, 'batchCount'),
+              };
+            }),
+          })),
+        },
+        {
+          label: 'subjects',
+          load: fetchApiCollection<Record<string, unknown>>('/api/subjects').then((rows) => ({
+            subjects: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              courseId: stringField(row, 'courseId'),
+              courseName: stringField(row, 'courseName') || undefined,
+              name: stringField(row, 'name'),
+              code: stringField(row, 'code'),
+              icon: stringField(row, 'icon', stringField(row, 'iconName', 'BookOpen')),
+              description: stringField(row, 'description'),
+              totalChapters: numberField(row, 'totalChapters'),
+            })),
+          })),
+        },
+        {
+          label: 'chapters',
+          load: fetchApiCollection<Record<string, unknown>>('/api/chapters').then((rows) => ({
+            chapters: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              subjectId: stringField(row, 'subjectId'),
+              subjectName: stringField(row, 'subjectName') || undefined,
+              chapterNumber: numberField(row, 'chapterNumber'),
+              title: stringField(row, 'title', stringField(row, 'name')),
+              description: stringField(row, 'description'),
+              estimatedHours: numberField(row, 'estimatedHours'),
+              totalLectures: numberField(row, 'totalLectures'),
+              totalNotes: numberField(row, 'totalNotes'),
+              isCompleted: typeof row.isCompleted === 'boolean' ? row.isCompleted : undefined,
+            })),
+          })),
+        },
+        {
+          label: 'batches',
+          load: fetchApiCollection<Record<string, unknown>>('/api/batches').then((rows) => ({
+            batches: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              name: stringField(row, 'name'),
+              code: stringField(row, 'code'),
+              category: stringField(row, 'category', 'Foundation'),
+              classLevel: stringField(row, 'classLevel') as Course['classLevel'],
+              branchId: stringField(row, 'branchId'),
+              branchName: stringField(row, 'branchName'),
+              courseId: stringField(row, 'courseId'),
+              courseName: stringField(row, 'courseName'),
+              academicYear: stringField(row, 'academicYear'),
+              startDate: stringField(row, 'startDate'),
+              endDate: stringField(row, 'endDate'),
+              roomNumber: stringField(row, 'roomNumber'),
+              timing: stringField(row, 'timing'),
+              maxCapacity: numberField(row, 'maxCapacity', 60),
+              enrolledStudentsCount: numberField(row, 'enrolledStudentsCount'),
+              teacherIds: stringArrayField(row, 'teacherIds'),
+              status: ['UPCOMING', 'ONGOING', 'COMPLETED'].includes(stringField(row, 'status'))
+                ? stringField(row, 'status') as 'UPCOMING' | 'ONGOING' | 'COMPLETED'
+                : 'ONGOING',
+            })),
+          })),
+        },
+        {
+          label: 'students',
+          load: fetchApiCollection<Record<string, unknown>>('/api/students').then((rows) => ({
+            students: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              userId: stringField(row, 'userId'),
+              classLevel: stringField(row, 'classLevel') as Course['classLevel'],
+              enrollmentNumber: stringField(row, 'enrollmentNumber'),
+              fullName: stringField(row, 'fullName'),
+              email: stringField(row, 'email'),
+              phone: stringField(row, 'phone'),
+              dateOfBirth: stringField(row, 'dateOfBirth'),
+              gender: ['MALE', 'FEMALE', 'OTHER'].includes(stringField(row, 'gender'))
+                ? stringField(row, 'gender') as 'MALE' | 'FEMALE' | 'OTHER'
+                : 'OTHER',
+              avatarUrl: stringField(row, 'avatarUrl') || undefined,
+              branchId: stringField(row, 'branchId'),
+              branchName: stringField(row, 'branchName'),
+              courseId: stringField(row, 'courseId'),
+              courseName: stringField(row, 'courseName'),
+              batchId: stringField(row, 'batchId'),
+              batchName: stringField(row, 'batchName'),
+              rollNumber: stringField(row, 'rollNumber'),
+              admissionDate: stringField(row, 'admissionDate'),
+              parentUserId: stringField(row, 'parentUserId') || undefined,
+              parentName: stringField(row, 'parentName') || undefined,
+              parentPhone: stringField(row, 'parentPhone') || undefined,
+              parentEmail: stringField(row, 'parentEmail') || undefined,
+              parentRelation: row.parentRelation === 'FATHER' ||
+                row.parentRelation === 'MOTHER' || row.parentRelation === 'GUARDIAN'
+                ? row.parentRelation
+                : undefined,
+              attendanceRate: numberField(row, 'attendanceRate', 100),
+              studyStreakDays: numberField(row, 'studyStreakDays'),
+              overallScorePercent: numberField(row, 'overallScorePercent'),
+              totalFee: numberField(row, 'totalFee'),
+              feeBreakdown: Array.isArray(row.feeBreakdown)
+                ? row.feeBreakdown.filter(isRecord).flatMap((fee) =>
+                    typeof fee.label === 'string' && typeof fee.amount === 'number'
+                      ? [{ label: fee.label, amount: fee.amount }]
+                      : [])
+                : [],
+              feeStatementSharedAt: stringField(row, 'feeStatementSharedAt') || undefined,
+              paidFee: numberField(row, 'paidFee'),
+              pendingFee: numberField(row, 'pendingFee'),
+              status: ['ACTIVE', 'ON_LEAVE', 'ALUMNI', 'SUSPENDED'].includes(stringField(row, 'status'))
+                ? stringField(row, 'status') as StudentProfile['status']
+                : 'ACTIVE',
+            })),
+          })),
+        },
+        {
+          label: 'teachers',
+          load: fetchApiCollection<Record<string, unknown>>('/api/teachers').then((rows) => ({
+            teachers: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              userId: stringField(row, 'userId'),
+              employeeCode: stringField(row, 'employeeCode'),
+              fullName: stringField(row, 'fullName'),
+              email: stringField(row, 'email'),
+              phone: stringField(row, 'phone'),
+              avatarUrl: stringField(row, 'avatarUrl') || undefined,
+              specialization: stringField(row, 'specialization'),
+              qualification: stringField(row, 'qualification', stringField(row, 'qualifications')),
+              experienceYears: numberField(row, 'experienceYears'),
+              assignedBranchIds: stringArrayField(row, 'assignedBranchIds'),
+              assignedSubjectIds: stringArrayField(row, 'assignedSubjectIds'),
+              assignedSubjects: stringArrayField(row, 'assignedSubjects'),
+              assignedBatches: Array.isArray(row.assignedBatches)
+                ? row.assignedBatches.filter(isRecord).flatMap((batch) =>
+                    typeof batch.batchId === 'string' &&
+                    typeof batch.batchName === 'string' &&
+                    typeof batch.branchName === 'string' &&
+                    typeof batch.subjectName === 'string'
+                      ? [{
+                          batchId: batch.batchId,
+                          batchName: batch.batchName,
+                          branchName: batch.branchName,
+                          subjectName: batch.subjectName,
+                        }]
+                      : [])
+                : [],
+              rating: numberField(row, 'rating', 5),
+              joiningDate: stringField(row, 'joiningDate'),
+            })),
+          })),
+        },
+        {
+          label: 'attendance',
+          load: fetchApiCollection<Record<string, unknown>>('/api/attendance').then((rows) => ({
+            attendance: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              studentId: stringField(row, 'studentId'),
+              studentName: stringField(row, 'studentName'),
+              enrollmentNumber: stringField(row, 'enrollmentNumber'),
+              batchId: stringField(row, 'batchId'),
+              batchName: stringField(row, 'batchName'),
+              date: stringField(row, 'date'),
+              status: ['PRESENT', 'ABSENT', 'LATE', 'EXCUSED'].includes(stringField(row, 'status'))
+                ? stringField(row, 'status') as AttendanceRecord['status']
+                : 'PRESENT',
+              markedByTeacherId: stringField(row, 'markedByTeacherId'),
+              markedByTeacherName: stringField(row, 'markedByTeacherName'),
+              remarks: stringField(row, 'remarks') || undefined,
+            })),
+          })),
+        },
+        {
+          label: 'materials',
+          load: getSharedMaterials().then(({ materials }) => ({ materials })),
+        },
+        {
+          label: 'assignments',
+          load: fetchApiCollection<Record<string, unknown>>('/api/assignments').then((rows) => ({
+            assignments: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              title: stringField(row, 'title'),
+              description: stringField(row, 'description'),
+              subjectId: stringField(row, 'subjectId'),
+              subjectName: stringField(row, 'subjectName'),
+              batchId: stringField(row, 'batchId'),
+              batchName: stringField(row, 'batchName'),
+              assignedByTeacherName: stringField(row, 'assignedByTeacherName'),
+              dueDate: stringField(row, 'dueDate'),
+              maxMarks: numberField(row, 'maxMarks'),
+              attachmentUrl: stringField(row, 'attachmentUrl') || undefined,
+              createdAt: stringField(row, 'createdAt'),
+              submissionsCount: numberField(row, 'submissionsCount'),
+              totalStudents: numberField(row, 'totalStudents'),
+            })),
+          })),
+        },
+        {
+          label: 'submissions',
+          load: fetchApiCollection<AssignmentSubmission>('/api/submissions').then((submissions) => ({
+            submissions,
+          })),
+        },
+        {
+          label: 'exams',
+          load: fetchExaminations().then((exams) => ({ exams })),
+        },
+        {
+          label: 'exam attempts',
+          load: fetchApiCollection<Record<string, unknown>>('/api/exams/attempts').then((rows) => ({
+            examAttempts: rows.map((row) => {
+              const rawAnswers = row.answers ?? row.answersJson;
+              const answers = Array.isArray(rawAnswers)
+                ? rawAnswers.filter(isRecord).map((answer) => ({
+                    questionId: stringField(answer, 'questionId'),
+                    selectedOptionId: stringField(answer, 'selectedOptionId') || undefined,
+                    isCorrect: answer.isCorrect === true,
+                    timeSpentSeconds: numberField(answer, 'timeSpentSeconds'),
+                  }))
+                : isRecord(rawAnswers)
+                  ? Object.entries(rawAnswers).map(([questionId, selectedOptionId]) => ({
+                      questionId,
+                      selectedOptionId: typeof selectedOptionId === 'string'
+                        ? selectedOptionId
+                        : undefined,
+                      isCorrect: false,
+                      timeSpentSeconds: 0,
+                    }))
+                  : [];
+              return {
+                id: stringField(row, 'id'),
+                examId: stringField(row, 'examId'),
+                examTitle: stringField(row, 'examTitle'),
+                studentId: stringField(row, 'studentId'),
+                studentName: stringField(row, 'studentName'),
+                startedAt: stringField(row, 'startedAt'),
+                submittedAt: stringField(row, 'submittedAt'),
+                score: numberField(row, 'score'),
+                totalMarks: numberField(row, 'totalMarks'),
+                percentage: numberField(row, 'percentage'),
+                rank: numberField(row, 'rank', 1),
+                totalParticipants: numberField(row, 'totalParticipants', 1),
+                accuracy: numberField(row, 'accuracy'),
+                correctAnswersCount: numberField(row, 'correctAnswersCount'),
+                incorrectAnswersCount: numberField(row, 'incorrectAnswersCount'),
+                unattemptedCount: numberField(row, 'unattemptedCount'),
+                answers,
+              };
+            }),
+          })),
+        },
+        {
+          label: 'announcements',
+          load: fetchApiCollection<Record<string, unknown>>('/api/announcements').then((rows) => ({
+            announcements: rows.map((row) => ({
+              id: stringField(row, 'id'),
+              title: stringField(row, 'title'),
+              content: stringField(row, 'content'),
+              senderRole: stringField(row, 'senderRole'),
+              senderName: stringField(row, 'senderName'),
+              targetRoles: stringArrayField(row, 'targetRoles') as UserRole[],
+              branchId: stringField(row, 'branchId') || undefined,
+              branchName: stringField(row, 'branchName') || undefined,
+              priority: ['NORMAL', 'HIGH', 'URGENT'].includes(stringField(row, 'priority'))
+                ? stringField(row, 'priority') as Announcement['priority']
+                : 'NORMAL',
+              publishedAt: stringField(row, 'publishedAt'),
+            })),
+          })),
+        },
+        {
+          label: 'timetable',
+          load: fetchTimetable().then((timetable) => ({ timetable })),
+        },
+      ];
+
+      if (['SUPER_ADMIN', 'INSTITUTE_ADMIN', 'BRANCH_ADMIN'].includes(currentRole)) {
+        requests.push(
+          {
+            label: 'users',
+            load: fetchApiCollection<Record<string, unknown>>('/api/users').then((rows) => ({
+              users: rows.map((row) => {
+                const createdAt = stringField(row, 'createdAt', new Date().toISOString());
+                return {
+                  id: stringField(row, 'id'),
+                  loginId: stringField(row, 'loginId'),
+                  name: stringField(row, 'name'),
+                  email: stringField(row, 'email'),
+                  phone: stringField(row, 'phone'),
+                  role: stringField(row, 'role', 'STUDENT') as UserRole,
+                  branchId: stringField(row, 'branchId') || undefined,
+                  branchName: stringField(row, 'branchName') || undefined,
+                  avatarUrl: stringField(row, 'avatarUrl') || undefined,
+                  isActive: row.isActive !== false,
+                  createdAt,
+                  updatedAt: stringField(row, 'updatedAt', createdAt),
+                };
+              }),
+            })),
+          },
+          {
+            label: 'activity logs',
+            load: fetchApiCollection<Record<string, unknown>>('/api/audit-logs').then((rows) => ({
+              activityLogs: rows.map((row) => ({
+                id: stringField(row, 'id'),
+                userId: stringField(row, 'userId'),
+                userName: stringField(row, 'userName', stringField(row, 'actorName')),
+                userRole: stringField(row, 'userRole', stringField(row, 'actorRole', 'SUPER_ADMIN')) as UserRole,
+                action: stringField(row, 'action'),
+                details: stringField(row, 'details'),
+                ipAddress: stringField(row, 'ipAddress'),
+                timestamp: stringField(row, 'timestamp'),
+              })),
+            })),
+          },
         );
       }
 
-      try {
-        const shared = await getSharedMaterials();
-        materials = !shared.initialized && stored.materials.length > 0
-          ? await saveSharedMaterials(stored.materials)
-          : shared.materials;
-      } catch (error) {
-        console.error("Failed to sync shared study materials; using this browser's saved copy:", error);
+      if (['SUPER_ADMIN', 'INSTITUTE_ADMIN', 'BRANCH_ADMIN', 'PARENT'].includes(currentRole)) {
+        requests.push({
+          label: 'parents',
+          load: fetchApiCollection<ParentProfile>('/api/parents').then((parents) => ({ parents })),
+        });
       }
-      try {
-        const sharedExams = await fetchExaminations();
-        const sharedExamIds = new Set(sharedExams.map((exam) => exam.id));
-        exams = [...sharedExams, ...stored.exams.filter((exam) => !sharedExamIds.has(exam.id))];
-      } catch (error) {
-        console.error("Failed to sync examinations; using this browser's saved copy:", error);
+
+      if (['SUPER_ADMIN', 'INSTITUTE_ADMIN', 'BRANCH_ADMIN', 'STUDENT', 'PARENT'].includes(currentRole)) {
+        requests.push({
+          label: 'fee payments',
+          load: fetchApiCollection<FeePaymentRecord>('/api/fees').then((feePayments) => ({
+            feePayments,
+          })),
+        });
       }
-      persistData({ ...stored, materials, exams, timetable });
+
+      const remoteData: Partial<LocalData> = {};
+      const errors = [...migrationErrors];
+      await Promise.all(requests.map(async ({ label, load }) => {
+        try {
+          Object.assign(remoteData, await load);
+        } catch (error) {
+          console.error(`Failed to synchronize ${label} with the server:`, error);
+          errors.push(`${label}: ${String(error)}`);
+        }
+      }));
+
+      let merged = mergeServerData(remoteData, mergeAuthProfiles(localData, initialProfiles));
+      const studentsById = new Map(merged.students.map((student) => [student.id, student]));
+      const submissionsByAssignment = new Map<string, number>();
+      for (const submission of merged.submissions) {
+        submissionsByAssignment.set(
+          submission.assignmentId,
+          (submissionsByAssignment.get(submission.assignmentId) ?? 0) + 1,
+        );
+      }
+      merged = {
+        ...merged,
+        branches: merged.branches.map((branch) => ({
+          ...branch,
+          totalStudents: merged.students.filter((student) => student.branchId === branch.id).length,
+          totalTeachers: merged.teachers.filter((teacher) =>
+            teacher.assignedBranchIds.includes(branch.id),
+          ).length,
+          totalBatches: merged.batches.filter((batch) => batch.branchId === branch.id).length,
+        })),
+        courses: merged.courses.map((course) => ({
+          ...course,
+          subjectCount: merged.subjects.filter((subject) => subject.courseId === course.id).length,
+          batchCount: merged.batches.filter((batch) => batch.courseId === course.id).length,
+        })),
+        assignments: merged.assignments.map((assignment) => ({
+          ...assignment,
+          submissionsCount: submissionsByAssignment.get(assignment.id) ?? assignment.submissionsCount,
+          totalStudents: merged.students.filter((student) => student.batchId === assignment.batchId).length,
+        })),
+        attendance: merged.attendance.map((record) => ({
+          ...record,
+          enrollmentNumber: record.enrollmentNumber ||
+            studentsById.get(record.studentId)?.enrollmentNumber || '',
+        })),
+      };
+      persistData(merged);
+      setSyncError(errors.length ? `Some records could not sync: ${errors.join('; ')}` : null);
+    } catch (error) {
+      console.error('Data synchronization failed:', error);
+      setSyncError(
+        `Could not synchronize workspace data: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
     } finally {
       setIsLoading(false);
     }
-  }, [initialProfiles]);
+  }, [currentRole, initialProfiles]);
+
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshData();
+    };
+    const intervalId = window.setInterval(refresh, 30000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [refreshData]);
 
   const refreshSharedMaterials = useCallback(async () => {
     const shared = await getSharedMaterials();
@@ -768,7 +1324,7 @@ export const HighStudyProvider: React.FC<{
   const addBranch = async (branchData: any) => {
     const branchId = createId('branch');
     const branchAdminName: string = branchData.branchAdminName || 'Assigned Branch Director';
-    const branch: Branch = {
+    const branchInput: Branch = {
       id: branchId,
       name: branchData.name,
       code: branchData.code,
@@ -784,19 +1340,35 @@ export const HighStudyProvider: React.FC<{
       isActive: branchData.isActive ?? true,
       createdAt: new Date().toISOString(),
     };
+    const savedBranch = await requestApiJson<Partial<Branch>>('/api/branches', 'POST', branchInput);
+    const branch: Branch = { ...branchInput, ...savedBranch };
     const branchAdminUserId = createId('user');
-    await createCredentialAccounts([{
-      id: branchAdminUserId,
-      loginId: branchData.adminLoginId,
-      password: branchData.adminPassword,
-      role: 'BRANCH_ADMIN',
-      branchId: branch.id,
-      branchName: branch.name,
-      name: branchAdminName,
-      email: branch.email,
-      phone: branch.phone,
-      profiles: [],
-    }]);
+    try {
+      await createCredentialAccounts([{
+        id: branchAdminUserId,
+        loginId: branchData.adminLoginId,
+        password: branchData.adminPassword,
+        role: 'BRANCH_ADMIN',
+        branchId: branch.id,
+        branchName: branch.name,
+        name: branchAdminName,
+        email: branch.email,
+        phone: branch.phone,
+        profiles: [],
+      }]);
+    } catch (error) {
+      try {
+        await requestApiJson(`/api/branches/${encodeURIComponent(branch.id)}`, 'DELETE');
+      } catch (cleanupError) {
+        throw new Error(
+          `${error instanceof Error ? error.message : 'Could not create branch account.'} ` +
+          `The branch was created but could not be rolled back: ${
+            cleanupError instanceof Error ? cleanupError.message : 'unknown server error'
+          }`,
+        );
+      }
+      throw error;
+    }
     saveUser({
       id: branchAdminUserId,
       loginId: branchData.adminLoginId,
@@ -817,7 +1389,7 @@ export const HighStudyProvider: React.FC<{
     const existing = dataRef.current.branches[0];
     if (existing) return existing;
 
-    const branch: Branch = {
+    const branchInput: Branch = {
       id: createId('branch'),
       name: 'Main Campus',
       code: 'MC-MAIN',
@@ -832,11 +1404,14 @@ export const HighStudyProvider: React.FC<{
       isActive: true,
       createdAt: new Date().toISOString(),
     };
+    const savedBranch = await requestApiJson<Partial<Branch>>('/api/branches', 'POST', branchInput);
+    const branch = { ...branchInput, ...savedBranch };
     updateCollection('branches', (branches) => branches.length > 0 ? branches : [branch]);
     return dataRef.current.branches[0] || branch;
   };
 
   const deleteBranch = async (id: string) => {
+    await requestApiJson(`/api/branches/${encodeURIComponent(id)}`, 'DELETE');
     updateCollection('branches', (branches) => branches.filter((branch) => branch.id !== id));
   };
 
@@ -862,6 +1437,8 @@ export const HighStudyProvider: React.FC<{
       subjectCount: 0,
       batchCount: 0,
     };
+    const savedCourse = await requestApiJson<Partial<Course>>('/api/courses', 'POST', course);
+    Object.assign(course, savedCourse);
     updateCollection('courses', (courses) => [course, ...courses]);
   };
 
@@ -875,7 +1452,13 @@ export const HighStudyProvider: React.FC<{
     if (!dataRef.current.courses.some((course) => course.id === id)) {
       throw new Error('Could not update course: course was not found.');
     }
-    await saveCourseFeeSettings(id, feeBreakdown, courseData.name, courseData.classLevel);
+    await saveCourseFeeSettings(
+      id,
+      feeBreakdown,
+      courseData.name,
+      courseData.classLevel,
+      { ...courseData, totalFee: Number(courseData.totalFee), additionalFees },
+    );
     const course: Course = {
       ...dataRef.current.courses.find((item) => item.id === id)!,
       ...courseData,
@@ -914,6 +1497,7 @@ export const HighStudyProvider: React.FC<{
     if (!dataRef.current.courses.some((course) => course.id === id)) {
       throw new Error('Could not delete course: course was not found.');
     }
+    await requestApiJson(`/api/courses/${encodeURIComponent(id)}`, 'DELETE');
     updateCollection('courses', (courses) => courses.filter((course) => course.id !== id));
   };
 
@@ -937,6 +1521,8 @@ export const HighStudyProvider: React.FC<{
       teacherIds: batchData.teacherIds ?? [],
       status: batchData.status ?? 'UPCOMING',
     };
+    const savedBatch = await requestApiJson<Partial<Batch>>('/api/batches', 'POST', batch);
+    Object.assign(batch, savedBatch);
     updateCollection('batches', (batches) => [batch, ...batches]);
   };
 
@@ -944,8 +1530,13 @@ export const HighStudyProvider: React.FC<{
     if (!dataRef.current.batches.some((batch) => batch.id === updatedBatch.id)) {
       throw new Error('Could not update batch: batch was not found.');
     }
+    const savedBatch = await requestApiJson<Partial<Batch>>(
+      `/api/batches/${encodeURIComponent(updatedBatch.id)}`,
+      'PATCH',
+      updatedBatch,
+    );
     updateCollection('batches', (batches) => batches.map((batch) =>
-      batch.id === updatedBatch.id ? updatedBatch : batch,
+      batch.id === updatedBatch.id ? { ...updatedBatch, ...savedBatch } : batch,
     ));
   };
 
@@ -953,6 +1544,7 @@ export const HighStudyProvider: React.FC<{
     if (!dataRef.current.batches.some((batch) => batch.id === id)) {
       throw new Error('Could not delete batch: batch was not found.');
     }
+    await requestApiJson(`/api/batches/${encodeURIComponent(id)}`, 'DELETE');
     updateCollection('batches', (batches) => batches.filter((batch) => batch.id !== id));
   };
 
@@ -1221,17 +1813,27 @@ export const HighStudyProvider: React.FC<{
   ) => {
     const currentData = dataRef.current;
     const date = new Date().toISOString().slice(0, 10);
-    const attendanceRecords: AttendanceRecord[] = records.map((record) => ({
-      id: createId('attendance'),
-      studentId: record.studentId,
-      studentName: record.studentName,
-      enrollmentNumber: currentData.students.find((student) => student.id === record.studentId)?.enrollmentNumber || record.roll,
-      batchId,
-      batchName,
-      date,
-      status: record.status,
-      markedByTeacherId: currentData.users.find((user) => user.name === teacherName)?.id || '',
-      markedByTeacherName: teacherName,
+    const { records: savedRecords } = await requestApiJson<{ records: Record<string, unknown>[] }>(
+      '/api/attendance/batch',
+      'POST',
+      {
+        batchId,
+        records: records.map((record) => ({ studentId: record.studentId, status: record.status })),
+      },
+    );
+    const attendanceRecords: AttendanceRecord[] = savedRecords.map((record) => ({
+      id: stringField(record, 'id'),
+      studentId: stringField(record, 'studentId'),
+      studentName: stringField(record, 'studentName'),
+      enrollmentNumber: stringField(record, 'enrollmentNumber'),
+      batchId: stringField(record, 'batchId', batchId),
+      batchName: stringField(record, 'batchName', batchName),
+      date: stringField(record, 'date', date),
+      status: stringField(record, 'status', 'PRESENT') as AttendanceRecord['status'],
+      markedByTeacherId: stringField(record, 'markedByTeacherId') ||
+        currentData.users.find((user) => user.name === teacherName)?.id || '',
+      markedByTeacherName: stringField(record, 'markedByTeacherName', teacherName),
+      remarks: stringField(record, 'remarks') || undefined,
     }));
     updateCollection('attendance', (attendance) => [...attendanceRecords, ...attendance]);
   };
@@ -1284,7 +1886,11 @@ export const HighStudyProvider: React.FC<{
       submissionsCount: 0,
       totalStudents: dataRef.current.students.filter((student) => student.batchId === assignmentData.batchId).length,
     };
-    updateCollection('assignments', (assignments) => [assignment, ...assignments]);
+    const savedAssignment = await requestApiJson<Partial<Assignment>>('/api/assignments', 'POST', assignment);
+    updateCollection('assignments', (assignments) => [
+      { ...assignment, ...savedAssignment },
+      ...assignments,
+    ]);
   };
 
   const submitAssignment = async (
@@ -1304,7 +1910,10 @@ export const HighStudyProvider: React.FC<{
       remarks,
       status: 'PENDING',
     };
-    updateCollection('submissions', (submissions) => [submission, ...submissions]);
+    const savedSubmission = await requestApiJson<AssignmentSubmission>('/api/submissions', 'POST', {
+      ...submission,
+    });
+    updateCollection('submissions', (submissions) => [savedSubmission, ...submissions]);
     updateCollection('assignments', (assignments) => assignments.map((assignment) =>
       assignment.id === assignmentId
         ? { ...assignment, submissionsCount: assignment.submissionsCount + 1 }
@@ -1314,9 +1923,14 @@ export const HighStudyProvider: React.FC<{
 
   const evaluateSubmission = async (submissionId: string, obtainedMarks: number, teacherFeedback: string) => {
     const evaluatedAt = new Date().toISOString();
+    const savedSubmission = await requestApiJson<Partial<AssignmentSubmission>>(
+      `/api/submissions/${encodeURIComponent(submissionId)}/evaluate`,
+      'PATCH',
+      { obtainedMarks, teacherFeedback },
+    );
     updateCollection('submissions', (submissions) => submissions.map((submission) =>
       submission.id === submissionId
-        ? { ...submission, obtainedMarks, teacherFeedback, evaluatedAt, status: 'EVALUATED' }
+        ? { ...submission, ...savedSubmission, obtainedMarks, teacherFeedback, evaluatedAt, status: 'EVALUATED' }
         : submission,
     ));
   };
@@ -1357,6 +1971,7 @@ export const HighStudyProvider: React.FC<{
       body: JSON.stringify({
         ...input,
         liveClassUrl: input.meetUrl,
+        batchName: dataRef.current.batches.find((batch) => batch.id === input.batchId)?.name,
       }),
     });
 
@@ -1432,7 +2047,25 @@ export const HighStudyProvider: React.FC<{
       unattemptedCount,
       answers,
     };
-    updateCollection('examAttempts', (attempts) => [attempt, ...attempts]);
+    const saved = await requestApiJson<Record<string, unknown>>('/api/exams/submit', 'POST', {
+      examId: attemptData.examId,
+      answers: attemptData.answers,
+    });
+    const savedAttempt: ExamAttempt = {
+      ...attempt,
+      id: stringField(saved, 'id', attempt.id),
+      startedAt: stringField(saved, 'startedAt', attempt.startedAt),
+      submittedAt: stringField(saved, 'submittedAt', attempt.submittedAt),
+      score: numberField(saved, 'score', attempt.score),
+      totalMarks: numberField(saved, 'totalMarks', attempt.totalMarks),
+      percentage: numberField(saved, 'percentage', attempt.percentage),
+      rank: numberField(saved, 'rank', attempt.rank),
+      accuracy: numberField(saved, 'accuracy', attempt.accuracy),
+      correctAnswersCount: numberField(saved, 'correctAnswersCount', attempt.correctAnswersCount),
+      incorrectAnswersCount: numberField(saved, 'incorrectAnswersCount', attempt.incorrectAnswersCount),
+      unattemptedCount: numberField(saved, 'unattemptedCount', attempt.unattemptedCount),
+    };
+    updateCollection('examAttempts', (attempts) => [savedAttempt, ...attempts]);
   };
 
   const processFeePayment = async (paymentData: {
@@ -1475,7 +2108,8 @@ export const HighStudyProvider: React.FC<{
       feeType: paymentData.feeType ?? 'FULL_PAYMENT',
       status: 'SUCCESS',
     };
-    updateCollection('feePayments', (payments) => [payment, ...payments]);
+    const savedPayment = await requestApiJson<FeePaymentRecord>('/api/fees/collect', 'POST', payment);
+    updateCollection('feePayments', (payments) => [savedPayment, ...payments]);
     updateCollection('students', (students) => students.map((item) => item.id === student.id
       ? {
           ...item,
@@ -1500,7 +2134,11 @@ export const HighStudyProvider: React.FC<{
       priority: announcementData.priority,
       publishedAt: new Date().toISOString(),
     };
-    updateCollection('announcements', (announcements) => [announcement, ...announcements]);
+    const savedAnnouncement = await requestApiJson<Partial<Announcement>>('/api/announcements', 'POST', announcement);
+    updateCollection('announcements', (announcements) => [
+      { ...announcement, ...savedAnnouncement },
+      ...announcements,
+    ]);
   };
 
   const clearAllData = async () => {
@@ -1547,6 +2185,7 @@ export const HighStudyProvider: React.FC<{
         currentUser: user,
         currentRole,
         isLoading,
+        syncError,
         refreshData,
         addBranch,
         ensureDefaultBranch,

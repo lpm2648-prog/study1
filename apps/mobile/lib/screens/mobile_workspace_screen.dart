@@ -9,6 +9,7 @@ import '../services/fee_pdf_service.dart';
 import '../services/question_pdf_service.dart';
 import '../widgets/learning_space_components.dart';
 import 'file_manager_screen.dart';
+import 'support_center_screen.dart';
 
 class MobileWorkspaceScreen extends StatefulWidget {
   const MobileWorkspaceScreen({
@@ -405,43 +406,11 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     );
   }
 
-  Future<void> _submitSupportRequest() async {
-    final fields = [
-      const _FormField(
-        'category',
-        'Request type',
-        initial: 'ACCOUNT',
-        options: [
-          _FormOption('ACCOUNT', 'Account access'),
-          _FormOption('COURSE', 'Course or learning'),
-          _FormOption('PAYMENT', 'Fees or payments'),
-          _FormOption('TECHNICAL', 'Technical issue'),
-          _FormOption('OTHER', 'Other'),
-        ],
-      ),
-      const _FormField('subject', 'Subject'),
-      const _FormField('message', 'Describe your issue or question'),
-    ];
-    final values = await showModalBottomSheet<Map<String, String>>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (context) => _RecordFormSheet(
-        title: 'Contact Learning Space support',
-        fields: fields,
-      ),
-    );
-    if (values == null) return;
-
-    try {
-      await HighStudyApiService.post('support/requests', values);
-      if (mounted) {
-        _showMessage('Support request sent to missioncarrier8@gmail.com.');
-      }
-    } catch (error) {
-      if (mounted) _showMessage('Could not send your support request: $error');
-    }
-  }
+  Future<void> _openSupportCenter() => Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => MobileSupportCenterScreen(user: _user),
+    ),
+  );
 
   Future<void> _refresh() async {
     if (mounted) {
@@ -670,7 +639,7 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                 if (['STUDENT', 'PARENT', 'TEACHER'].contains(_role))
                   IconButton(
                     tooltip: 'Help & support',
-                    onPressed: _submitSupportRequest,
+                    onPressed: _openSupportCenter,
                     icon: const Icon(Icons.support_agent_rounded),
                   ),
                 IconButton(
@@ -753,6 +722,9 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
   }
 
   Widget _buildTab(_WorkspaceTab tab) {
+    if (tab.id == 'support') {
+      return MobileSupportCenterScreen(user: _user, embedded: true);
+    }
     if (tab.id == 'files') {
       return FileManagerScreen(
         role: _role,
@@ -1204,7 +1176,7 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                     'Send a request to missioncarrier8@gmail.com',
                   ),
                   trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: _submitSupportRequest,
+                  onTap: _openSupportCenter,
                 ),
               ],
             ],
@@ -4030,6 +4002,11 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),
         _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
         _WorkspaceTab('qna', 'Student Q&A', Icons.forum_outlined),
+        _WorkspaceTab(
+          'support',
+          'Help & Support',
+          Icons.support_agent_outlined,
+        ),
         _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'STUDENT':
@@ -4044,6 +4021,11 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         _WorkspaceTab('ai', 'AI tutor', Icons.auto_awesome_outlined),
         _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
         _WorkspaceTab('performance', 'Results', Icons.bar_chart_outlined),
+        _WorkspaceTab(
+          'support',
+          'Help & Support',
+          Icons.support_agent_outlined,
+        ),
         _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     case 'PARENT':
@@ -4056,6 +4038,11 @@ List<_WorkspaceTab> _tabsForRole(String role) {
         ),
         _WorkspaceTab('performance', 'Performance', Icons.bar_chart_outlined),
         _WorkspaceTab('fees', 'Fees', Icons.payments_outlined),
+        _WorkspaceTab(
+          'support',
+          'Help & Support',
+          Icons.support_agent_outlined,
+        ),
         _WorkspaceTab('profile', 'Profile', Icons.person_outline_rounded),
       ];
     default:
@@ -4078,9 +4065,9 @@ List<_WorkspaceTab> _primaryTabsForRole(String role) {
       'profile',
     ],
     'BRANCH_ADMIN' => ['overview', 'students', 'attendance', 'fees', 'profile'],
-    'TEACHER' => ['overview', 'files', 'materials', 'live', 'profile'],
-    'STUDENT' => ['overview', 'files', 'materials', 'exams', 'profile'],
-    'PARENT' => ['overview', 'attendance', 'performance', 'fees', 'profile'],
+    'TEACHER' => ['overview', 'files', 'materials', 'live', 'support'],
+    'STUDENT' => ['overview', 'files', 'materials', 'exams', 'support'],
+    'PARENT' => ['overview', 'attendance', 'performance', 'fees', 'support'],
     _ => ['overview', 'profile'],
   };
   return tabs.where((tab) => preferredIds.contains(tab.id)).toList();
