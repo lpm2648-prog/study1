@@ -64,9 +64,14 @@ export const courses = pgTable('courses', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   code: text('code').notNull().unique(),
+  classLevel: text('class_level').notNull().default(''),
   targetExam: text('target_exam').notNull(),
   durationMonths: integer('duration_months').notNull(),
   totalFee: doublePrecision('total_fee').notNull(),
+  additionalFees: jsonb('additional_fees')
+    .$type<Array<{ label: string; amount: number }>>()
+    .notNull()
+    .default([]),
   description: text('description').notNull(),
   isActive: boolean('is_active').default(true).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -131,6 +136,10 @@ export const students = pgTable('students', {
   branchName: text('branch_name').notNull(),
   courseId: text('course_id').notNull(),
   courseName: text('course_name').notNull(),
+  feeBreakdown: jsonb('fee_breakdown')
+    .$type<Array<{ label: string; amount: number }>>()
+    .notNull()
+    .default([]),
   batchId: text('batch_id').notNull(),
   batchName: text('batch_name').notNull(),
   rollNumber: text('roll_number').notNull(),

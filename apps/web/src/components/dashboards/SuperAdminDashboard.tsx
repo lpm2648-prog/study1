@@ -57,6 +57,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ active
     updateBatch,
     deleteBatch,
     updateStudentFee,
+    writeOffStudentBalance,
     loadSampleData
   } = useHighStudy();
 
@@ -85,6 +86,22 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ active
   } | null>(null);
   const [feeAmount, setFeeAmount] = useState('0');
   const [studentActionError, setStudentActionError] = useState('');
+
+  const clearStudentBalance = async (student: StudentProfile) => {
+    const reason = window.prompt(`Why should ${student.fullName}'s remaining balance be cleared?`);
+    if (!reason?.trim()) return;
+    if (!window.confirm(
+      `Write off ₹${student.pendingFee.toLocaleString()} for ${student.fullName}? Payment receipts will be kept.`,
+    )) return;
+    setStudentActionError('');
+    try {
+      await writeOffStudentBalance(student.id, reason.trim());
+    } catch (error) {
+      setStudentActionError(
+        error instanceof Error ? error.message : 'Could not clear this student balance.',
+      );
+    }
+  };
 
   // Calculations
   const totalStudents = students.length;
@@ -632,8 +649,18 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ active
                           className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                         >
                           <CreditCard className="h-3 w-3" />
-                          Edit payment
+                          Update fee
                         </button>
+                        {s.pendingFee > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void clearStudentBalance(s)}
+                            aria-label={`Clear remaining balance for ${s.fullName}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-200 px-2 py-1 text-[11px] font-semibold text-amber-700 hover:bg-amber-50 dark:border-amber-900 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                          >
+                            Clear due
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -977,6 +1004,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ active
         <FeeStatementModal
           student={viewingFeeStatement}
           course={courses.find((course) => course.id === viewingFeeStatement.courseId)}
+          academicSession={batches.find((batch) => batch.id === viewingFeeStatement.batchId)?.academicYear}
+          payments={feePayments.filter((payment) => payment.studentId === viewingFeeStatement.id)}
           onShareToParentDashboard={() => shareStudentFeeStatement(viewingFeeStatement.id)}
           onClose={() => setViewingFeeStatement(null)}
         />

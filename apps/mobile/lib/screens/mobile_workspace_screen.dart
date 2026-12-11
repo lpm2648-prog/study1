@@ -286,6 +286,69 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     );
   }
 
+  Future<void> _writeOffStudentBalance(Map<String, dynamic> student) async {
+    final id = student['id'];
+    if (id is! String || id.isEmpty) return;
+    final pendingFee = _number(student['pendingFee']);
+    if (pendingFee <= 0) return;
+
+    final reasonController = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Clear remaining balance?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Write off ${_currency(pendingFee)} for '
+              '${student['fullName'] ?? 'this student'}? Payment receipts will be kept.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: reasonController,
+              minLines: 2,
+              maxLines: 4,
+              decoration: const InputDecoration(
+                labelText: 'Reason for balance adjustment',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(dialogContext, reasonController.text),
+            child: const Text('Clear balance'),
+          ),
+        ],
+      ),
+    );
+    reasonController.dispose();
+    if (reason == null) return;
+    if (reason.trim().isEmpty) {
+      _showMessage('Enter a reason for clearing the balance.');
+      return;
+    }
+
+    try {
+      await HighStudyApiService.post(
+        'admin/students/${Uri.encodeComponent(id)}/fees/write-off',
+        {'reason': reason.trim()},
+      );
+      await _refresh();
+      _showMessage('Remaining balance cleared. Payment receipts were kept.');
+    } catch (error) {
+      _showMessage('Could not clear the remaining balance: $error');
+    }
+  }
+
   Future<void> _shareFeeStatement(Map<String, dynamic> student) async {
     final id = student['id'];
     if (id is! String || id.isEmpty) return;
@@ -306,11 +369,16 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     await _showForm(
       'Update course fee settings',
       [
-        const _FormField('courseName', 'Course name'),
-        const _FormField(
+        _FormField(
+          'courseName',
+          'Course name',
+          initial: course['name']?.toString() ?? '',
+        ),
+        _FormField(
           'classLevel',
           'Class level (optional)',
           required: false,
+          initial: course['classLevel']?.toString() ?? '',
         ),
         const _FormField('componentLabel', 'Fee component', initial: 'Tuition'),
         _FormField(
@@ -335,6 +403,44 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
         },
       ),
     );
+  }
+
+  Future<void> _submitSupportRequest() async {
+    final fields = [
+      const _FormField(
+        'category',
+        'Request type',
+        initial: 'ACCOUNT',
+        options: [
+          _FormOption('ACCOUNT', 'Account access'),
+          _FormOption('COURSE', 'Course or learning'),
+          _FormOption('PAYMENT', 'Fees or payments'),
+          _FormOption('TECHNICAL', 'Technical issue'),
+          _FormOption('OTHER', 'Other'),
+        ],
+      ),
+      const _FormField('subject', 'Subject'),
+      const _FormField('message', 'Describe your issue or question'),
+    ];
+    final values = await showModalBottomSheet<Map<String, String>>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => _RecordFormSheet(
+        title: 'Contact Learning Space support',
+        fields: fields,
+      ),
+    );
+    if (values == null) return;
+
+    try {
+      await HighStudyApiService.post('support/requests', values);
+      if (mounted) {
+        _showMessage('Support request sent to missioncarrier8@gmail.com.');
+      }
+    } catch (error) {
+      if (mounted) _showMessage('Could not send your support request: $error');
+    }
   }
 
   Future<void> _refresh() async {
@@ -560,6 +666,12 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                     tooltip: 'Create notice',
                     onPressed: _createAnnouncement,
                     icon: const Icon(Icons.add_alert_outlined),
+                  ),
+                if (['STUDENT', 'PARENT', 'TEACHER'].contains(_role))
+                  IconButton(
+                    tooltip: 'Help & support',
+                    onPressed: _submitSupportRequest,
+                    icon: const Icon(Icons.support_agent_rounded),
                   ),
                 IconButton(
                   tooltip: 'Toggle appearance',
@@ -1083,28 +1195,18 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                   ),
                 ),
               ),
-              const Divider(height: 1, indent: 56),
-              ListTile(
-                leading: const Icon(Icons.support_agent_rounded),
-                title: const Text('Help & support'),
-                subtitle: const Text('Contact your institute administrator'),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => showDialog<void>(
-                  context: context,
-                  builder: (context) => AlertDialog(
-                    title: const Text('Learning Space support'),
-                    content: const Text(
-                      'For account, course, or payment support, please contact your institute administrator.',
-                    ),
-                    actions: [
-                      TextButton(
-                        onPressed: () => Navigator.pop(context),
-                        child: const Text('Close'),
-                      ),
-                    ],
+              if (['STUDENT', 'PARENT', 'TEACHER'].contains(_role)) ...[
+                const Divider(height: 1, indent: 56),
+                ListTile(
+                  leading: const Icon(Icons.support_agent_rounded),
+                  title: const Text('Help & support'),
+                  subtitle: const Text(
+                    'Send a request to missioncarrier8@gmail.com',
                   ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: _submitSupportRequest,
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -1298,7 +1400,9 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                 leading: const Icon(Icons.cloud_off_outlined),
                 title: const Text('Some workspace data could not be loaded'),
                 subtitle: Text(
-                  '${_loadErrors.length} request(s) failed. Refresh to retry.',
+                  '${_loadErrors.length} request(s) failed:\n'
+                  '${_loadErrors.entries.map((entry) => '${_sectionName(entry.key)}: ${entry.value}').join('\n')}\n'
+                  'Refresh to retry.',
                 ),
                 trailing: IconButton(
                   onPressed: _refresh,
@@ -1623,7 +1727,7 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     final students = switch (_role) {
       'STUDENT' => [_activeProfile()],
       'PARENT' => _linkedStudentRecords(),
-      _ => _data['students'] ?? <Map<String, dynamic>>[],
+      _ => _visibleRecords('students'),
     };
     final total = students.fold<double>(
       0,
@@ -1662,6 +1766,54 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                 _feeAmount('Pending', pending),
               ],
             ),
+            if ([
+                  'SUPER_ADMIN',
+                  'INSTITUTE_ADMIN',
+                  'BRANCH_ADMIN',
+                ].contains(_role) &&
+                students.isNotEmpty) ...[
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: Text('Student-wise balances (${students.length})'),
+                children: [
+                  for (final student in students)
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        student['fullName']?.toString() ?? 'Student',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        'Paid ${_currency(student['paidFee'])} · '
+                        'Pending ${_currency(student['pendingFee'])}',
+                      ),
+                      trailing: PopupMenuButton<String>(
+                        tooltip: 'Fee actions',
+                        onSelected: (action) {
+                          if (action == 'update') {
+                            _updateStudentFees(student);
+                          } else if (action == 'write-off') {
+                            _writeOffStudentBalance(student);
+                          }
+                        },
+                        itemBuilder: (context) => [
+                          const PopupMenuItem(
+                            value: 'update',
+                            child: Text('Update fee'),
+                          ),
+                          if (_number(student['pendingFee']) > 0)
+                            const PopupMenuItem(
+                              value: 'write-off',
+                              child: Text('Clear remaining balance'),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ],
             for (final student in students)
               if (student['feeBreakdown'] is List) ...[
                 const Divider(height: 24),
@@ -3245,10 +3397,14 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
 
   Future<void> _openSharedFile(String fileId) async {
     try {
-      final response = await HighStudyApiService.getSharedFileDownloadInfo(fileId);
+      final response = await HighStudyApiService.getSharedFileDownloadInfo(
+        fileId,
+      );
       final url = response['url'];
       if (url is! String || url.isEmpty) {
-        throw const HighStudyApiException('The server returned an invalid file link.');
+        throw const HighStudyApiException(
+          'The server returned an invalid file link.',
+        );
       }
       await _openLink(url);
     } catch (error) {

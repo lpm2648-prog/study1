@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
+import 'pdf_viewer_screen.dart';
 
 class FileManagerScreen extends StatefulWidget {
   const FileManagerScreen({
@@ -743,22 +744,54 @@ class _FileManagerScreenState extends State<FileManagerScreen> {
 
   Future<void> _downloadFile(Map<String, dynamic> file) async {
     try {
-      final response = await HighStudyApiService.getSharedFileDownloadInfo(
-        file['id'] as String,
-      );
-      final value = response['url'];
-      final uri = value is String ? Uri.tryParse(value) : null;
-      if (uri == null || !uri.hasScheme) {
-        throw const HighStudyApiException(
-          'The server returned an invalid download link.',
-        );
-      }
+      final uri = await _getFileDownloadUri(file);
       if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
         throw const HighStudyApiException('Could not open the file download.');
       }
     } catch (error) {
       if (mounted) _showMessage('Could not download this file: $error');
     }
+  }
+
+  Future<void> _openPdfFile(Map<String, dynamic> file) async {
+    try {
+      final uri = await _getFileDownloadUri(file);
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => PdfViewerScreen(
+            uri: uri,
+            title: '${file['originalFileName'] ?? 'PDF document'}',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) _showMessage('Could not open this PDF: $error');
+    }
+  }
+
+  Future<Uri> _getFileDownloadUri(Map<String, dynamic> file) async {
+    final fileId = file['id'];
+    if (fileId is! String || fileId.isEmpty) {
+      throw const HighStudyApiException('This file has no valid ID.');
+    }
+    final response = await HighStudyApiService.getSharedFileDownloadInfo(
+      fileId,
+    );
+    final value = response['url'];
+    final uri = value is String ? Uri.tryParse(value) : null;
+    if (uri == null || !uri.hasScheme) {
+      throw const HighStudyApiException(
+        'The server returned an invalid download link.',
+      );
+    }
+    return uri;
+  }
+
+  bool _isPdfFile(Map<String, dynamic> file) {
+    final mimeType = '${file['mimeType']}'.toLowerCase();
+    final fileName = '${file['originalFileName']}'.toLowerCase();
+    return mimeType == 'application/pdf' || fileName.endsWith('.pdf');
   }
 
   void _showMessage(String message) {
@@ -1137,7 +1170,9 @@ class _FileManagerScreenState extends State<FileManagerScreen> {
                                       trailing: PopupMenuButton<String>(
                                         tooltip: 'File actions',
                                         onSelected: (action) {
-                                          if (action == 'download') {
+                                          if (action == 'open-pdf') {
+                                            _openPdfFile(file);
+                                          } else if (action == 'download') {
                                             _downloadFile(file);
                                           } else if (action == 'delete') {
                                             _deleteFile(file);
@@ -1146,6 +1181,12 @@ class _FileManagerScreenState extends State<FileManagerScreen> {
                                           }
                                         },
                                         itemBuilder: (context) => [
+                                          if (_scope != 'trash')
+                                            if (_isPdfFile(file))
+                                              const PopupMenuItem(
+                                                value: 'open-pdf',
+                                                child: Text('Open PDF'),
+                                              ),
                                           if (_scope != 'trash')
                                             const PopupMenuItem(
                                               value: 'download',
@@ -1164,8 +1205,12 @@ class _FileManagerScreenState extends State<FileManagerScreen> {
                                         ],
                                       ),
                                       onTap: () {
-                                        if (_scope != 'trash')
+                                        if (_scope == 'trash') return;
+                                        if (_isPdfFile(file)) {
+                                          _openPdfFile(file);
+                                        } else {
                                           _downloadFile(file);
+                                        }
                                       },
                                     ),
                                   ),

@@ -1,10 +1,17 @@
 import React, { useState } from 'react';
 import { Download, MessageCircle, Share2, X } from 'lucide-react';
-import type { Course, FeeComponent, StudentProfile } from '@highstudy/shared-types';
+import type {
+  Course,
+  FeeComponent,
+  FeePaymentRecord,
+  StudentProfile,
+} from '@highstudy/shared-types';
 
 interface FeeStatementModalProps {
   student: StudentProfile;
   course?: Course;
+  payments: FeePaymentRecord[];
+  academicSession?: string;
   onClose: () => void;
   onShareToParentDashboard?: () => Promise<void>;
 }
@@ -12,12 +19,16 @@ interface FeeStatementModalProps {
 export const FeeStatementModal: React.FC<FeeStatementModalProps> = ({
   student,
   course,
+  payments,
+  academicSession,
   onClose,
   onShareToParentDashboard,
 }) => {
   const [isSharing, setIsSharing] = useState(false);
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [sharedToParent, setSharedToParent] = useState(Boolean(student.feeStatementSharedAt));
   const [shareError, setShareError] = useState('');
+  const [pdfError, setPdfError] = useState('');
   const courseBreakdown: FeeComponent[] = course
     ? [{ label: 'Tuition', amount: course.totalFee }, ...(course.additionalFees || [])]
     : [];
@@ -42,6 +53,53 @@ export const FeeStatementModal: React.FC<FeeStatementModalProps> = ({
     : phoneDigits.startsWith('0') && phoneDigits.length === 11
       ? `91${phoneDigits.slice(1)}`
       : phoneDigits;
+
+  const downloadOfficialStatement = async () => {
+    setIsGeneratingPdf(true);
+    setPdfError('');
+    try {
+      const { createFeeStatementPdf } = await import(
+        '../../services/feeStatementPdf'
+      );
+      await Promise.all([
+        document.fonts.load('400 12px "Noto Sans Devanagari"', 'नमस्ते Student'),
+        document.fonts.load('700 12px "Noto Sans Devanagari"', 'MISSION CARRIER'),
+      ]);
+      const templateResponse = await fetch(
+        '/mission-carrier-premium-fee-documents.pdf',
+      );
+      if (!templateResponse.ok) {
+        throw new Error('Could not load the Mission Carrier fee statement template.');
+      }
+      const pdfBytes = await createFeeStatementPdf({
+        templateBytes: new Uint8Array(await templateResponse.arrayBuffer()),
+        student,
+        course,
+        payments,
+        academicSession,
+      });
+      const objectUrl = URL.createObjectURL(
+        new Blob([Uint8Array.from(pdfBytes)], { type: 'application/pdf' }),
+      );
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      const fileId = (student.enrollmentNumber || student.id).replace(
+        /[^a-zA-Z0-9._-]+/g,
+        '-',
+      );
+      link.download = `mission-carrier-fee-statement-${fileId}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (error) {
+      setPdfError(
+        error instanceof Error ? error.message : 'Could not generate the official fee statement.',
+      );
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
@@ -88,6 +146,7 @@ export const FeeStatementModal: React.FC<FeeStatementModalProps> = ({
 
         <p className="text-[10px] text-slate-500">Fee items and amounts are set by the institute administrator. This statement is not a payment receipt.</p>
         {shareError && <p role="alert" className="text-xs text-red-600">{shareError}</p>}
+        {pdfError && <p role="alert" className="text-xs text-red-600">{pdfError}</p>}
         {sharedToParent && (
           <p role="status" className="text-xs font-medium text-emerald-700">
             Fee statement shared to the parent dashboard.
@@ -122,9 +181,14 @@ export const FeeStatementModal: React.FC<FeeStatementModalProps> = ({
             <MessageCircle className="h-3.5 w-3.5" />
             WhatsApp summary
           </a>
-          <button type="button" onClick={() => window.print()} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700">
+          <button
+            type="button"
+            disabled={isGeneratingPdf}
+            onClick={() => void downloadOfficialStatement()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-wait disabled:opacity-60"
+          >
             <Download className="h-3.5 w-3.5" />
-            Print / Save as PDF
+            {isGeneratingPdf ? 'Generating PDF...' : 'Download official PDF'}
           </button>
         </div>
       </section>

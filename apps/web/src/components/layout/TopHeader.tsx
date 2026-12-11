@@ -4,7 +4,7 @@
 
 import type { FC } from 'react';
 import { User } from '@highstudy/shared-types';
-import { Sun, Moon, Bell, BookOpen, LogOut } from 'lucide-react';
+import { Sun, Moon, Bell, BookOpen, LogOut, HelpCircle } from 'lucide-react';
 
 interface TopHeaderProps {
   currentUser: User;
@@ -14,6 +14,7 @@ interface TopHeaderProps {
   unreadAnnouncementsCount: number;
   onOpenAnnouncements: () => void;
   onOpenAiTutor: () => void;
+  onOpenSupport: () => void;
   onOpenDataControls?: () => void;
 }
 
@@ -25,6 +26,7 @@ export const TopHeader: FC<TopHeaderProps> = ({
   unreadAnnouncementsCount,
   onOpenAnnouncements,
   onOpenAiTutor,
+  onOpenSupport,
   onOpenDataControls,
 }) => {
   return (
@@ -59,6 +61,16 @@ export const TopHeader: FC<TopHeaderProps> = ({
 
       {/* Zone 3: Actions & Profile */}
       <div className="flex items-center gap-3 shrink-0">
+        {['STUDENT', 'PARENT', 'TEACHER'].includes(currentUser.role) && (
+          <button
+            onClick={onOpenSupport}
+            className="p-2 text-slate-600 transition-colors hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            title="Help & Support"
+            aria-label="Help and support"
+          >
+            <HelpCircle className="h-4 w-4" />
+          </button>
+        )}
         <button
           onClick={onOpenAnnouncements}
           className="relative p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"

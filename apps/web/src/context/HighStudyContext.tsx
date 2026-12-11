@@ -86,6 +86,7 @@ interface HighStudyContextType {
   deleteTeacher: (id: string) => Promise<void>;
   shareStudentFeeStatement: (id: string) => Promise<void>;
   updateStudentFee: (id: string, totalFee: number, feeBreakdown: FeeComponent[]) => Promise<void>;
+  writeOffStudentBalance: (id: string, reason: string) => Promise<void>;
   addTeacher: (teacher: any) => Promise<void>;
   markBatchAttendance: (batchId: string, batchName: string, records: Array<{ studentId: string; studentName: string; roll: string; status: 'PRESENT' | 'ABSENT' | 'LATE' }>, teacherName: string) => Promise<void>;
   addStudyMaterial: (material: any) => Promise<void>;
@@ -562,6 +563,24 @@ const saveStudentFee = async (
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     throw new Error(getResponseError(payload, `Could not save student fee (HTTP ${response.status}).`));
+  }
+};
+
+const writeOffStudentFeeBalance = async (
+  studentId: string,
+  reason: string,
+): Promise<void> => {
+  const response = await fetch(
+    `/api/admin/students/${encodeURIComponent(studentId)}/fees/write-off`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    },
+  );
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(getResponseError(payload, `Could not adjust student balance (HTTP ${response.status}).`));
   }
 };
 
@@ -1104,6 +1123,38 @@ export const HighStudyProvider: React.FC<{
     })));
   };
 
+  const writeOffStudentBalance = async (id: string, reason: string) => {
+    const currentStudent = dataRef.current.students.find((student) => student.id === id);
+    if (!currentStudent) {
+      throw new Error('Could not adjust balance: student was not found.');
+    }
+    if (!reason.trim()) {
+      throw new Error('A reason is required to adjust the student balance.');
+    }
+    await writeOffStudentFeeBalance(id, reason.trim());
+    const adjustedTotal = currentStudent.paidFee;
+    updateCollection('students', (students) => students.map((student) =>
+      student.id === id
+        ? {
+            ...student,
+            totalFee: adjustedTotal,
+            feeBreakdown: [{
+              label: 'Adjusted total after balance waiver',
+              amount: adjustedTotal,
+            }],
+            pendingFee: 0,
+          }
+        : student,
+    ));
+    updateCollection('parents', (parents) => parents.map((parent) => ({
+      ...parent,
+      linkedStudents: parent.linkedStudents.map((student) => student.studentId === id
+        ? { ...student, pendingFee: 0 }
+        : student,
+      ),
+    })));
+  };
+
   const addTeacher = async (teacherData: any) => {
     const now = new Date().toISOString();
     const userId = teacherData.userId || createId('user');
@@ -1510,6 +1561,7 @@ export const HighStudyProvider: React.FC<{
         deleteStudent,
         shareStudentFeeStatement,
         updateStudentFee,
+        writeOffStudentBalance,
         addTeacher,
         deleteTeacher,
         markBatchAttendance,

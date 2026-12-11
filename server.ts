@@ -35,7 +35,7 @@ import {
   deleteStoredFile,
   uploadStoredFile,
 } from './src/services/fileStorageService.ts';
-import { and, desc, eq, gte, inArray, isNull, isNotNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, isNotNull, or, sql } from 'drizzle-orm';
 
 
 
@@ -55,6 +55,8 @@ const ALLOWED_ACCOUNT_ROLES = new Set<UserRole>([
   'STUDENT', 'TEACHER', 'PARENT', 'BRANCH_ADMIN', 'INSTITUTE_ADMIN',
 ]);
 const ADMIN_ROLES = new Set<UserRole>(['SUPER_ADMIN', 'INSTITUTE_ADMIN', 'BRANCH_ADMIN']);
+const SUPPORT_ROLES = new Set<UserRole>(['STUDENT', 'PARENT', 'TEACHER']);
+const SUPPORT_REQUEST_EMAIL = process.env.SUPPORT_EMAIL?.trim() || 'missioncarrier8@gmail.com';
 const MATERIAL_TYPES = new Set<StudyMaterial['type']>([
   'PDF_NOTE', 'VIDEO_LECTURE', 'FORMULA_SHEET', 'PRACTICE_SET', 'RECORDED_CLASS',
 ]);
@@ -2755,6 +2757,57 @@ app.post('/api/admin/accounts', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/support/requests', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to contact support.' });
+    return;
+  }
+  if (!SUPPORT_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Support requests are available to students, parents, and teachers.' });
+    return;
+  }
+
+  const { category, subject, message } = req.body as {
+    category?: unknown;
+    subject?: unknown;
+    message?: unknown;
+  };
+  const allowedCategories = new Set(['ACCOUNT', 'COURSE', 'PAYMENT', 'TECHNICAL', 'OTHER']);
+  if (
+    typeof category !== 'string' || !allowedCategories.has(category) ||
+    typeof subject !== 'string' || subject.trim().length < 3 || subject.trim().length > 120 ||
+    typeof message !== 'string' || message.trim().length < 10 || message.trim().length > 5000
+  ) {
+    res.status(400).json({ error: 'Choose a request category and enter a subject and message.' });
+    return;
+  }
+
+  try {
+    await sendEmail({
+      to: SUPPORT_REQUEST_EMAIL,
+      subject: `[Learning Space ${category}] ${subject.trim()}`,
+      text: [
+        'A support request was submitted from Learning Space.',
+        `Name: ${actor.name}`,
+        `Role: ${actor.role}`,
+        `Account ID: ${actor.id}`,
+        `Email: ${actor.email}`,
+        `Category: ${category}`,
+        `Subject: ${subject.trim()}`,
+        '',
+        message.trim(),
+      ].join('\n'),
+    });
+    res.status(202).json({ success: true, message: 'Your support request was sent.' });
+  } catch (error) {
+    console.error('Support request email failed:', error);
+    res.status(503).json({
+      error: `Support email is temporarily unavailable. Please email ${SUPPORT_REQUEST_EMAIL}.`,
+    });
+  }
+});
+
 // Archive a student (soft delete). Preserve login profile and academic/fee history.
 app.delete('/api/admin/students/:studentId', async (req: Request, res: Response) => {
   const actor = getSessionAccount(req);
@@ -2839,6 +2892,85 @@ app.delete('/api/admin/students/:studentId', async (req: Request, res: Response)
   } catch (error) {
     console.error('Student deletion failed:', error);
     res.status(500).json({ error: 'Could not delete the student account.' });
+  }
+});
+
+app.get('/api/admin/deleted-students', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to view deleted students.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can view deleted students.' });
+    return;
+  }
+  if (actor.role === 'BRANCH_ADMIN' && !actor.branchId) {
+    res.status(403).json({ error: 'Your administrator account has no assigned branch.' });
+    return;
+  }
+
+  try {
+    const deletedCondition = or(
+      isNotNull(schema.students.deletedAt),
+      eq(schema.students.status, 'DELETED'),
+    );
+    const records = await db
+      .select()
+      .from(schema.students)
+      .where(
+        actor.role === 'BRANCH_ADMIN'
+          ? and(deletedCondition, eq(schema.students.branchId, actor.branchId!))
+          : deletedCondition,
+      )
+      .orderBy(desc(schema.students.deletedAt));
+    res.json(records);
+  } catch (error) {
+    console.error('Deleted student roster fetch failed:', error);
+    res.status(500).json({ error: 'Could not load deleted students.' });
+  }
+});
+
+app.patch('/api/admin/students/:studentId/restore', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to restore students.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can restore students.' });
+    return;
+  }
+  if (actor.role === 'BRANCH_ADMIN' && !actor.branchId) {
+    res.status(403).json({ error: 'Your administrator account has no assigned branch.' });
+    return;
+  }
+
+  try {
+    const [student] = await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.id, req.params.studentId))
+      .limit(1);
+    if (!student || (actor.role === 'BRANCH_ADMIN' && student.branchId !== actor.branchId)) {
+      res.status(404).json({ error: 'Deleted student not found.' });
+      return;
+    }
+
+    await db.transaction(async (transaction) => {
+      await transaction
+        .update(schema.students)
+        .set({ deletedAt: null, status: 'ACTIVE' })
+        .where(eq(schema.students.id, student.id));
+      await transaction
+        .update(schema.users)
+        .set({ isActive: true })
+        .where(eq(schema.users.id, student.userId));
+    });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Student restore failed:', error);
+    res.status(500).json({ error: 'Could not restore the student.' });
   }
 });
 
@@ -2989,57 +3121,202 @@ app.patch('/api/admin/students/:studentId/fees', async (req: Request, res: Respo
     return;
   }
 
-  const studentProfile = authAccounts
-    .flatMap((account) => account.profiles)
-    .find((profile): profile is Extract<AuthProfile, { role: 'STUDENT' }> =>
-      profile.role === 'STUDENT' && profile.profile.id === studentId,
-    );
-  if (actor.role === 'BRANCH_ADMIN' && (!studentProfile || studentProfile.profile.branchId !== actor.branchId)) {
-    res.status(404).json({ error: 'Student not found in your branch.' });
+  let accountStoreUpdated = false;
+  try {
+    const [studentRecord] = await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.id, studentId))
+      .limit(1);
+    if (!studentRecord || studentRecord.deletedAt || studentRecord.status === 'DELETED') {
+      res.status(404).json({ error: 'Active student not found.' });
+      return;
+    }
+    if (actor.role === 'BRANCH_ADMIN' &&
+      (!actor.branchId || studentRecord.branchId !== actor.branchId)) {
+      res.status(404).json({ error: 'Student not found in your branch.' });
+      return;
+    }
+
+    const pendingFee = Math.max(0, totalFee - Number(studentRecord.paidFee || 0));
+    const updatedAccounts = authAccounts.map((account) => ({
+      ...account,
+      profiles: account.profiles.map((profile): AuthProfile => {
+        if (profile.role === 'STUDENT' && profile.profile.id === studentId) {
+          return {
+            ...profile,
+            profile: {
+              ...profile.profile,
+              totalFee,
+              feeBreakdown,
+              pendingFee,
+            },
+          };
+        }
+        if (profile.role === 'PARENT') {
+          return {
+            ...profile,
+            profile: {
+              ...profile.profile,
+              linkedStudents: profile.profile.linkedStudents.map((student) =>
+                student.studentId === studentId
+                  ? { ...student, pendingFee }
+                  : student,
+              ),
+            },
+          };
+        }
+        return profile;
+      }),
+    }));
+
+    await writeAuthAccounts(updatedAccounts);
+    accountStoreUpdated = true;
+    const updatedStudent = await db.transaction(async (transaction) => {
+      const [updated] = await transaction
+        .update(schema.students)
+        .set({ totalFee, pendingFee, feeBreakdown })
+        .where(eq(schema.students.id, studentId))
+        .returning({ id: schema.students.id });
+      if (updated) {
+        await transaction.insert(schema.activityLogs).values({
+          id: `log-${randomUUID()}`,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'STUDENT_FEE_UPDATED',
+          details: `Updated the fee total for student ${studentId}.`,
+          ipAddress: req.ip || null,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return updated;
+    });
+    if (!updatedStudent) {
+      await writeAuthAccounts(authAccounts);
+      res.status(404).json({ error: 'Active student not found.' });
+      return;
+    }
+
+    authAccounts = updatedAccounts;
+    res.json({ success: true, pendingFee });
+  } catch (error) {
+    if (accountStoreUpdated) {
+      try {
+        await writeAuthAccounts(authAccounts);
+      } catch (restoreError) {
+        console.error('Failed to restore student accounts after fee update error:', restoreError);
+      }
+    }
+    console.error('Student fee update failed:', error);
+    res.status(500).json({ error: 'Could not save the student fee.' });
+  }
+});
+
+app.post('/api/admin/students/:studentId/fees/write-off', async (req: Request, res: Response) => {
+  const actor = getSessionAccount(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign in is required to adjust student balances.' });
+    return;
+  }
+  if (!ADMIN_ROLES.has(actor.role)) {
+    res.status(403).json({ error: 'Only administrators can adjust student balances.' });
     return;
   }
 
-  const updatedAccounts = authAccounts.map((account) => ({
-    ...account,
-    profiles: account.profiles.map((profile): AuthProfile => {
-      if (profile.role === 'STUDENT' && profile.profile.id === studentId) {
-        return {
-          ...profile,
-          profile: {
-            ...profile.profile,
-            totalFee,
-            feeBreakdown,
-            pendingFee: Math.max(0, totalFee - profile.profile.paidFee),
-          },
-        };
-      }
-      if (profile.role === 'PARENT') {
-        return {
-          ...profile,
-          profile: {
-            ...profile.profile,
-            linkedStudents: profile.profile.linkedStudents.map((student) => {
-              return student.studentId === studentId
-                ? {
-                    ...student,
-                    pendingFee: Math.max(0, totalFee - (studentProfile?.profile.paidFee || 0)),
-                  }
-                : student;
-            }),
-          },
-        };
-      }
-      return profile;
-    }),
-  }));
+  const { studentId } = req.params;
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (!studentId.trim() || !reason || reason.length > 300) {
+    res.status(400).json({ error: 'A student ID and a reason of 1 to 300 characters are required.' });
+    return;
+  }
 
+  let accountStoreUpdated = false;
   try {
+    const [studentRecord] = await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.id, studentId))
+      .limit(1);
+    if (!studentRecord || studentRecord.deletedAt || studentRecord.status === 'DELETED') {
+      res.status(404).json({ error: 'Active student not found.' });
+      return;
+    }
+    if (actor.role === 'BRANCH_ADMIN' &&
+      (!actor.branchId || studentRecord.branchId !== actor.branchId)) {
+      res.status(404).json({ error: 'Student not found in your branch.' });
+      return;
+    }
+
+    const paidFee = Number(studentRecord.paidFee || 0);
+    const writtenOff = Math.max(0, Number(studentRecord.pendingFee || 0));
+    if (writtenOff === 0) {
+      res.status(409).json({ error: 'This student has no remaining balance to write off.' });
+      return;
+    }
+    const feeBreakdown = [{ label: 'Adjusted total after balance waiver', amount: paidFee }];
+    const updatedAccounts = authAccounts.map((account) => ({
+      ...account,
+      profiles: account.profiles.map((profile): AuthProfile => {
+        if (profile.role === 'STUDENT' && profile.profile.id === studentId) {
+          return {
+            ...profile,
+            profile: { ...profile.profile, totalFee: paidFee, feeBreakdown, pendingFee: 0 },
+          };
+        }
+        if (profile.role === 'PARENT') {
+          return {
+            ...profile,
+            profile: {
+              ...profile.profile,
+              linkedStudents: profile.profile.linkedStudents.map((student) =>
+                student.studentId === studentId ? { ...student, pendingFee: 0 } : student,
+              ),
+            },
+          };
+        }
+        return profile;
+      }),
+    }));
+
     await writeAuthAccounts(updatedAccounts);
+    accountStoreUpdated = true;
+    const updatedStudent = await db.transaction(async (transaction) => {
+      const [updated] = await transaction
+        .update(schema.students)
+        .set({ totalFee: paidFee, pendingFee: 0, feeBreakdown })
+        .where(eq(schema.students.id, studentId))
+        .returning({ id: schema.students.id });
+      if (updated) {
+        await transaction.insert(schema.activityLogs).values({
+          id: `log-${randomUUID()}`,
+          actorName: actor.name,
+          actorRole: actor.role,
+          action: 'STUDENT_FEE_BALANCE_WRITTEN_OFF',
+          details: `Wrote off ${writtenOff} in remaining fees for student ${studentId}. Reason: ${reason}`,
+          ipAddress: req.ip || null,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return updated;
+    });
+    if (!updatedStudent) {
+      await writeAuthAccounts(authAccounts);
+      res.status(404).json({ error: 'Active student not found.' });
+      return;
+    }
+
     authAccounts = updatedAccounts;
-    res.json({ success: true });
+    res.json({ success: true, writtenOff });
   } catch (error) {
-    console.error('Student fee update failed:', error);
-    res.status(500).json({ error: 'Could not save the student fee.' });
+    if (accountStoreUpdated) {
+      try {
+        await writeAuthAccounts(authAccounts);
+      } catch (restoreError) {
+        console.error('Failed to restore student accounts after balance write-off error:', restoreError);
+      }
+    }
+    console.error('Student fee balance write-off failed:', error);
+    res.status(500).json({ error: 'Could not adjust the student balance.' });
   }
 });
 
@@ -3060,64 +3337,147 @@ app.patch('/api/admin/courses/:courseId/fees', async (req: Request, res: Respons
     courseName?: unknown;
     classLevel?: unknown;
   };
-  if (!courseId.trim() || !isFeeBreakdown(feeBreakdown) ||
+  if (!courseId.trim() || !isFeeBreakdown(feeBreakdown) || feeBreakdown.length === 0 ||
     typeof courseName !== 'string' || !courseName.trim() ||
     (classLevel !== undefined && !isClassLevel(classLevel))) {
     res.status(400).json({ error: 'Course details and a valid fee breakdown are required.' });
     return;
   }
-  const totalFee = feeBreakdown.reduce((sum, component) => sum + component.amount, 0);
-  if (totalFee > 200000) {
+  const studentTotalFee = feeBreakdown.reduce((sum, component) => sum + component.amount, 0);
+  if (studentTotalFee < 0 || studentTotalFee > 200000) {
     res.status(400).json({ error: 'Course fees cannot exceed Ã¢â€šÂ¹2,00,000.' });
     return;
   }
+  const tuitionIndex = Math.max(
+    0,
+    feeBreakdown.findIndex((component) => component.label.trim().toLowerCase() === 'tuition'),
+  );
+  const courseTuitionFee = feeBreakdown[tuitionIndex].amount;
+  const courseAdditionalFees = feeBreakdown.filter((_, index) => index !== tuitionIndex);
 
-  const updatedFeesByStudentId = new Map<string, { pendingFee: number }>();
-  for (const profile of authAccounts.flatMap((account) => account.profiles)) {
-    if (profile.role === 'STUDENT' && profile.profile.courseId === courseId) {
-      updatedFeesByStudentId.set(profile.profile.id, {
-        pendingFee: Math.max(0, totalFee - profile.profile.paidFee),
-      });
-    }
-  }
-  const updatedAccounts = authAccounts.map((account) => ({
-    ...account,
-    profiles: account.profiles.map((profile): AuthProfile => {
-      if (profile.role === 'STUDENT' && updatedFeesByStudentId.has(profile.profile.id)) {
-        const fees = updatedFeesByStudentId.get(profile.profile.id)!;
-        return {
-          ...profile,
-          profile: {
-            ...profile.profile,
-            courseName: courseName.trim(),
-            classLevel: isClassLevel(classLevel) ? classLevel : profile.profile.classLevel,
-            totalFee,
-            feeBreakdown,
-            pendingFee: fees.pendingFee,
-          },
-        };
-      }
-      if (profile.role === 'PARENT') {
-        return {
-          ...profile,
-          profile: {
-            ...profile.profile,
-            linkedStudents: profile.profile.linkedStudents.map((student) => {
-              const fees = updatedFeesByStudentId.get(student.studentId);
-              return fees ? { ...student, pendingFee: fees.pendingFee } : student;
-            }),
-          },
-        };
-      }
-      return profile;
-    }),
-  }));
-
+  let accountStoreUpdated = false;
   try {
+    const [course] = await db
+      .select()
+      .from(schema.courses)
+      .where(eq(schema.courses.id, courseId))
+      .limit(1);
+    if (!course) {
+      res.status(404).json({ error: 'Course not found.' });
+      return;
+    }
+
+    const courseStudents = await db
+      .select()
+      .from(schema.students)
+      .where(eq(schema.students.courseId, courseId));
+    const activeCourseStudents = courseStudents.filter(
+      (student) => !student.deletedAt && student.status !== 'DELETED',
+    );
+    const updatedFeesByStudentId = new Map(
+      activeCourseStudents.map((student) => [
+        student.id,
+        { pendingFee: Math.max(0, studentTotalFee - Number(student.paidFee || 0)) },
+      ]),
+    );
+    const updatedAccounts = authAccounts.map((account) => ({
+      ...account,
+      profiles: account.profiles.map((profile): AuthProfile => {
+        if (profile.role === 'STUDENT') {
+          const fees = updatedFeesByStudentId.get(profile.profile.id);
+          if (!fees) return profile;
+          return {
+            ...profile,
+            profile: {
+              ...profile.profile,
+              courseName: courseName.trim(),
+              classLevel: isClassLevel(classLevel) ? classLevel : profile.profile.classLevel,
+              totalFee: studentTotalFee,
+              feeBreakdown,
+              pendingFee: fees.pendingFee,
+            },
+          };
+        }
+        if (profile.role === 'PARENT') {
+          return {
+            ...profile,
+            profile: {
+              ...profile.profile,
+              linkedStudents: profile.profile.linkedStudents.map((student) => {
+                const fees = updatedFeesByStudentId.get(student.studentId);
+                return fees ? { ...student, pendingFee: fees.pendingFee } : student;
+              }),
+            },
+          };
+        }
+        return profile;
+      }),
+    }));
+
     await writeAuthAccounts(updatedAccounts);
+    accountStoreUpdated = true;
+    const updatedCourse = await db.transaction(async (transaction) => {
+      const [updated] = await transaction
+        .update(schema.courses)
+        .set({
+          name: courseName.trim(),
+          classLevel: isClassLevel(classLevel) ? classLevel : course.classLevel,
+          totalFee: courseTuitionFee,
+          additionalFees: courseAdditionalFees,
+        })
+        .where(eq(schema.courses.id, courseId))
+        .returning({ id: schema.courses.id });
+      if (!updated) return undefined;
+
+      if (activeCourseStudents.length > 0) {
+        await transaction
+          .update(schema.students)
+          .set({
+            courseName: courseName.trim(),
+            feeBreakdown,
+            totalFee: studentTotalFee,
+            pendingFee: sql`GREATEST(0, ${studentTotalFee} - ${schema.students.paidFee})`,
+          })
+          .where(inArray(
+            schema.students.id,
+            activeCourseStudents.map((student) => student.id),
+          ));
+      }
+      await transaction
+        .update(schema.batches)
+        .set({ courseName: courseName.trim() })
+        .where(eq(schema.batches.courseId, courseId));
+      await transaction.insert(schema.activityLogs).values({
+        id: `log-${randomUUID()}`,
+        actorName: actor.name,
+        actorRole: actor.role,
+        action: 'COURSE_FEE_UPDATED',
+        details: `Updated course ${courseId} fee settings to ${studentTotalFee}.`,
+        ipAddress: req.ip || null,
+        timestamp: new Date().toISOString(),
+      });
+      return updated;
+    });
+    if (!updatedCourse) {
+      await writeAuthAccounts(authAccounts);
+      res.status(404).json({ error: 'Course not found.' });
+      return;
+    }
+
     authAccounts = updatedAccounts;
-    res.json({ success: true, updatedStudents: updatedFeesByStudentId.size });
+    res.json({
+      success: true,
+      totalFee: studentTotalFee,
+      updatedStudents: activeCourseStudents.length,
+    });
   } catch (error) {
+    if (accountStoreUpdated) {
+      try {
+        await writeAuthAccounts(authAccounts);
+      } catch (restoreError) {
+        console.error('Failed to restore accounts after course fee update error:', restoreError);
+      }
+    }
     console.error('Course fee update failed:', error);
     res.status(500).json({ error: 'Could not save course fee settings.' });
   }

@@ -473,6 +473,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({ activeTab = 'o
         <FeeStatementModal
           student={student}
           course={studentCourse}
+          payments={feePayments.filter((payment) => payment.studentId === student.id)}
           onClose={() => setViewingFeeStatement(false)}
         />
       )}

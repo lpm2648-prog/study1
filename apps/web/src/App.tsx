@@ -18,6 +18,7 @@ import { ParentDashboard } from './components/dashboards/ParentDashboard';
 import { LiveExamModal } from './components/exam/LiveExamModal';
 import { AiTutorModal } from './components/ai/AiTutorModal';
 import { ClearDataConfirmModal } from './components/modals/ClearDataConfirmModal';
+import { SupportRequestModal } from './components/modals/SupportRequestModal';
 import { FileManagerPage } from './components/files/FileManagerPage';
 import { Bell, X } from 'lucide-react';
 
@@ -50,6 +51,7 @@ function HighStudyWorkspace({
   const [isAiTutorOpen, setIsAiTutorOpen] = useState<boolean>(false);
   const [isAnnouncementsOpen, setIsAnnouncementsOpen] = useState<boolean>(false);
   const [isDataControlsOpen, setIsDataControlsOpen] = useState<boolean>(false);
+  const [isSupportOpen, setIsSupportOpen] = useState<boolean>(false);
 
   // Sync dark mode class on document element
   useEffect(() => {
@@ -88,6 +90,7 @@ function HighStudyWorkspace({
         unreadAnnouncementsCount={announcements.length}
         onOpenAnnouncements={() => setIsAnnouncementsOpen(true)}
         onOpenAiTutor={() => setIsAiTutorOpen(true)}
+        onOpenSupport={() => setIsSupportOpen(true)}
         onOpenDataControls={() => setIsDataControlsOpen(true)}
       />
 
@@ -163,6 +166,11 @@ function HighStudyWorkspace({
       <ClearDataConfirmModal
         isOpen={isDataControlsOpen}
         onClose={() => setIsDataControlsOpen(false)}
+      />
+
+      <SupportRequestModal
+        isOpen={isSupportOpen}
+        onClose={() => setIsSupportOpen(false)}
       />
 
       {/* Announcements Drawer Modal */}

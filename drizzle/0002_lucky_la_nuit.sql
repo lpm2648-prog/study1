@@ -1,0 +1,1 @@
+ALTER TABLE "courses" ADD COLUMN "class_level" text DEFAULT '' NOT NULL;

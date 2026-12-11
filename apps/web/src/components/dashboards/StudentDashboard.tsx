@@ -1024,6 +1024,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <FeeStatementModal
                   student={student}
                   course={studentCourse}
+                  payments={feePayments.filter((payment) => payment.studentId === student.id)}
                   onClose={() => setIsFeeStatementOpen(false)}
                 />
               )}
