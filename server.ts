@@ -349,6 +349,10 @@ const toAuthenticatedAccount = (account: StoredAuthAccount): AuthenticatedAccoun
 };
 
 const getSessionId = (req: Request): string | undefined => {
+  const bearerSessionId = req.headers.authorization
+    ?.match(/^Bearer\s+([a-f0-9]{64})$/i)?.[1];
+  if (bearerSessionId) return bearerSessionId;
+
   const cookie = req.headers.cookie?.split(';')
     .map((value) => value.trim())
     .find((value) => value.startsWith(`${AUTH_SESSION_COOKIE}=`));

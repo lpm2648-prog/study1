@@ -57,7 +57,7 @@ class HighStudyApiService {
 
     final response = await http.get(
       _uri('/auth/session'),
-      headers: {'Cookie': cookie},
+      headers: await _headers(),
     );
     if (response.statusCode == 401) {
       await _clearSessionCookie();
@@ -72,7 +72,7 @@ class HighStudyApiService {
 
     final response = await http.post(
       _uri('/auth/logout'),
-      headers: {'Cookie': cookie},
+      headers: await _headers(),
     );
     _decodeResponse(response);
     await _clearSessionCookie();
@@ -210,7 +210,14 @@ class HighStudyApiService {
     final headers = <String, String>{};
     if (json) headers['Content-Type'] = 'application/json';
     final cookie = await _readSessionCookie();
-    if (cookie != null && cookie.isNotEmpty) headers['Cookie'] = cookie;
+    if (cookie != null && cookie.isNotEmpty) {
+      headers['Cookie'] = cookie;
+      const sessionCookiePrefix = '$_sessionCookieName=';
+      if (cookie.startsWith(sessionCookiePrefix)) {
+        headers['Authorization'] =
+            'Bearer ${cookie.substring(sessionCookiePrefix.length)}';
+      }
+    }
     return headers;
   }
 
