@@ -655,6 +655,20 @@ const initializeAuthStore = async (): Promise<void> => {
   console.log(`Initialized Super Admin account "${normalizedLoginId}".`);
 };
 
+const ensureAuthSessionSchema = async (): Promise<void> => {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      id text PRIMARY KEY NOT NULL,
+      account_id text NOT NULL,
+      expires_at timestamp with time zone NOT NULL
+    )
+  `);
+  await db.execute(sql`
+    CREATE INDEX IF NOT EXISTS auth_sessions_expires_at_idx
+    ON auth_sessions (expires_at)
+  `);
+};
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -7186,6 +7200,7 @@ app.post('/api/db/clear', async (_req: Request, res: Response) => {
 // FRONTEND STATIC ASSETS & VITE INTEGRATION
 // -------------------------------------------------------------------
 async function startServer() {
+  await ensureAuthSessionSchema();
   await initializeAuthStore();
   if (process.env.NODE_ENV === 'production') {
     // Serve production build from dist/
