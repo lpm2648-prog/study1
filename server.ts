@@ -35,7 +35,7 @@ import {
   deleteStoredFile,
   uploadStoredFile,
 } from './src/services/fileStorageService.ts';
-import { and, desc, eq, gte, inArray, isNull, isNotNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, isNotNull, lte, or, sql } from 'drizzle-orm';
 
 
 
@@ -81,11 +81,6 @@ interface StoredAuthAccount {
   profiles: AuthProfile[];
 }
 
-interface AuthSession {
-  accountId: string;
-  expiresAt: number;
-}
-
 interface CreateAccountPayload {
   id: string;
   loginId: string;
@@ -99,7 +94,7 @@ interface CreateAccountPayload {
   profiles: AuthProfile[];
 }
 
-const authSessions = new Map<string, AuthSession>();
+const sessionAccounts = new WeakMap<Request, StoredAuthAccount>();
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 let questionStoreMutation: Promise<void> = Promise.resolve();
 let authAccounts: StoredAuthAccount[] = [];
@@ -353,19 +348,23 @@ const toAuthenticatedAccount = (account: StoredAuthAccount): AuthenticatedAccoun
   return { user, profiles: account.profiles };
 };
 
-const getSessionAccount = (req: Request): StoredAuthAccount | undefined => {
+const getSessionId = (req: Request): string | undefined => {
   const cookie = req.headers.cookie?.split(';')
     .map((value) => value.trim())
     .find((value) => value.startsWith(`${AUTH_SESSION_COOKIE}=`));
   const sessionId = cookie?.slice(AUTH_SESSION_COOKIE.length + 1);
-  if (!sessionId) return undefined;
-  const session = authSessions.get(sessionId);
-  if (!session) return undefined;
-  if (session.expiresAt <= Date.now()) {
-    authSessions.delete(sessionId);
-    return undefined;
-  }
-  return authAccounts.find((account) => account.id === session.accountId);
+  return sessionId || undefined;
+};
+
+const getSessionAccount = (req: Request): StoredAuthAccount | undefined =>
+  sessionAccounts.get(req);
+
+const revokeAuthSessionsForAccounts = async (
+  accountIds: string[],
+): Promise<void> => {
+  if (accountIds.length === 0) return;
+  await db.delete(schema.authSessions)
+    .where(inArray(schema.authSessions.accountId, accountIds));
 };
 
 const requireSuperAdmin = (
@@ -656,6 +655,48 @@ const initializeAuthStore = async (): Promise<void> => {
   console.log(`Initialized Super Admin account "${normalizedLoginId}".`);
 };
 
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+app.use('/api', async (req: Request, _res: Response, next: NextFunction) => {
+  const sessionId = getSessionId(req);
+  if (!sessionId) {
+    next();
+    return;
+  }
+
+  try {
+    const [session] = await db.select()
+      .from(schema.authSessions)
+      .where(eq(schema.authSessions.id, sessionId))
+      .limit(1);
+    if (!session) {
+      next();
+      return;
+    }
+
+    if (session.expiresAt.getTime() <= Date.now()) {
+      await db.delete(schema.authSessions)
+        .where(eq(schema.authSessions.id, sessionId));
+      next();
+      return;
+    }
+
+    const account = authAccounts.find((item) => item.id === session.accountId);
+    if (!account) {
+      await db.delete(schema.authSessions)
+        .where(eq(schema.authSessions.id, sessionId));
+      next();
+      return;
+    }
+    sessionAccounts.set(req, account);
+    next();
+  } catch (error) {
+    console.error('Failed to resolve authentication session:', error);
+    next(error);
+  }
+});
+
 app.use('/api/files', (req: Request, res: Response, next: NextFunction) => {
   const actor = getSessionAccount(req);
   if (actor?.role !== 'PARENT') {
@@ -665,9 +706,6 @@ app.use('/api/files', (req: Request, res: Response, next: NextFunction) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') req.resume();
   res.status(403).json({ error: 'Parent accounts do not have file-system access.' });
 });
-
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // -------------------------------------------------------------------
 // REST API ROUTES (/api/*)
@@ -2550,8 +2588,15 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       }
     }
     loginAttempts.delete(clientKey);
+    await db.delete(schema.authSessions)
+      .where(lte(schema.authSessions.expiresAt, new Date(now)));
     const sessionId = randomBytes(32).toString('hex');
-    authSessions.set(sessionId, { accountId: account.id, expiresAt: now + AUTH_SESSION_TTL_MS });
+    const expiresAt = new Date(now + AUTH_SESSION_TTL_MS);
+    await db.insert(schema.authSessions).values({
+      id: sessionId,
+      accountId: account.id,
+      expiresAt,
+    });
     setAuthCookie(res, sessionId);
     res.json(toAuthenticatedAccount(account));
   } catch (error) {
@@ -2569,14 +2614,19 @@ app.get('/api/auth/session', (req: Request, res: Response) => {
   res.json(toAuthenticatedAccount(account));
 });
 
-app.post('/api/auth/logout', (req: Request, res: Response) => {
-  const cookie = req.headers.cookie?.split(';')
-    .map((value) => value.trim())
-    .find((value) => value.startsWith(`${AUTH_SESSION_COOKIE}=`));
-  const sessionId = cookie?.slice(AUTH_SESSION_COOKIE.length + 1);
-  if (sessionId) authSessions.delete(sessionId);
-  res.setHeader('Set-Cookie', `${AUTH_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
-  res.json({ success: true });
+app.post('/api/auth/logout', async (req: Request, res: Response) => {
+  try {
+    const sessionId = getSessionId(req);
+    if (sessionId) {
+      await db.delete(schema.authSessions)
+        .where(eq(schema.authSessions.id, sessionId));
+    }
+    res.setHeader('Set-Cookie', `${AUTH_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Sign-out failed:', error);
+    res.status(500).json({ error: 'Could not sign out. Please try again.' });
+  }
 });
 
 
@@ -2680,9 +2730,7 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
       ? { ...item, passwordSalt, passwordHash, emailVerifiedAt: item.emailVerifiedAt || new Date().toISOString() }
       : item);
     await saveAuthAccounts(updatedAccounts);
-    for (const [sessionId, session] of authSessions) {
-      if (session.accountId === account.id) authSessions.delete(sessionId);
-    }
+    await revokeAuthSessionsForAccounts([account.id]);
     res.json({ success: true, message: 'Password reset successfully. Sign in with your new password.' });
   } catch (error) {
     console.error('Password reset failed:', error);
@@ -3588,9 +3636,7 @@ app.delete('/api/admin/students/:studentId', async (req: Request, res: Response)
         }
       }
     });
-    for (const [sessionId, session] of authSessions) {
-      if (studentAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
-    }
+    await revokeAuthSessionsForAccounts(studentAccountIds);
     await writeAuthAccounts(updatedAccounts);
     authAccounts = updatedAccounts;
     res.json({ success: true });
@@ -3752,9 +3798,7 @@ app.delete('/api/admin/teachers/:teacherId', async (req: Request, res: Response)
       return;
     }
     authAccounts = updatedAccounts;
-    for (const [sessionId, session] of authSessions) {
-      if (deletedAccountIds.includes(session.accountId)) authSessions.delete(sessionId);
-    }
+    await revokeAuthSessionsForAccounts(deletedAccountIds);
     res.json({ success: true });
   } catch (error) {
     if (accountStoreUpdated) {

@@ -36,6 +36,13 @@
       "when": 1796984268443,
       "tag": "0004_syllabus_metadata",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797063009989,
+      "tag": "0005_persistent_auth_sessions",
+      "breakpoints": true
     }
   ]
 }

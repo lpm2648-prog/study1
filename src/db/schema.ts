@@ -3,7 +3,7 @@
  * Dialect: PostgreSQL (via Cloud SQL & Drizzle ORM)
  */
 
-import { pgTable, text, serial, integer, doublePrecision, boolean, timestamp, jsonb } from 'drizzle-orm/pg-core';
+import { pgTable, text, serial, integer, doublePrecision, boolean, timestamp, jsonb, index } from 'drizzle-orm/pg-core';
 //  Super Admin Credentials (PostgreSQL Authentication)
 export const superAdminCredentials = pgTable('super_admin_credentials', {
   id: text('id').primaryKey(),
@@ -58,6 +58,14 @@ export const users = pgTable('users', {
   isActive: boolean('is_active').default(true).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+export const authSessions = pgTable('auth_sessions', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (table) => [
+  index('auth_sessions_expires_at_idx').on(table.expiresAt),
+]);
 
 // 4. Courses & Programs
 export const courses = pgTable('courses', {

@@ -9,6 +9,7 @@ import '../services/fee_pdf_service.dart';
 import '../services/question_pdf_service.dart';
 import '../widgets/learning_space_components.dart';
 import 'file_manager_screen.dart';
+import 'pdf_viewer_screen.dart';
 import 'support_center_screen.dart';
 
 class MobileWorkspaceScreen extends StatefulWidget {
@@ -1932,6 +1933,18 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     if (_role == 'STUDENT') {
       final profile = _activeProfile();
       final batchId = profile['batchId'];
+      if (key == 'materials') {
+        final studentBatchIds = (_data['batches'] ?? [])
+            .map((batch) => batch['id'])
+            .whereType<String>()
+            .toSet();
+        if (studentBatchIds.isEmpty) return [];
+        return records.where((item) {
+          final batchIds = item['batchIds'];
+          return batchIds is List &&
+              batchIds.any((id) => studentBatchIds.contains(id));
+        }).toList();
+      }
       if (key == 'assignments' && batchId is String) {
         return records.where((item) => item['batchId'] == batchId).toList();
       }
@@ -2317,7 +2330,7 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                 child: Padding(
                   padding: const EdgeInsets.only(top: 10),
                   child: OutlinedButton.icon(
-                    onPressed: () => _openSharedFile(record['id'] as String),
+                    onPressed: () => _openSharedFile(record),
                     icon: const Icon(Icons.download_outlined),
                     label: const Text('Open shared file'),
                   ),
@@ -3367,18 +3380,37 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     }
   }
 
-  Future<void> _openSharedFile(String fileId) async {
+  Future<void> _openSharedFile(Map<String, dynamic> file) async {
     try {
+      final fileId = file['id'];
+      if (fileId is! String || fileId.isEmpty) {
+        throw const HighStudyApiException('This file has no valid ID.');
+      }
       final response = await HighStudyApiService.getSharedFileDownloadInfo(
         fileId,
       );
       final url = response['url'];
-      if (url is! String || url.isEmpty) {
+      final uri = url is String ? Uri.tryParse(url) : null;
+      if (uri == null || !uri.hasScheme) {
         throw const HighStudyApiException(
           'The server returned an invalid file link.',
         );
       }
-      await _openLink(url);
+      final mimeType = file['mimeType']?.toString().toLowerCase() ?? '';
+      final fileName = file['originalFileName']?.toString().toLowerCase() ?? '';
+      if (mimeType == 'application/pdf' || fileName.endsWith('.pdf')) {
+        if (!mounted) return;
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => PdfViewerScreen(
+              uri: uri,
+              title: file['originalFileName']?.toString() ?? 'PDF document',
+            ),
+          ),
+        );
+      } else {
+        await _openLink(uri.toString());
+      }
     } catch (error) {
       _showMessage('Could not open this shared file: $error');
     }
@@ -4013,6 +4045,7 @@ List<_WorkspaceTab> _tabsForRole(String role) {
       return const [
         _WorkspaceTab('overview', 'Overview', Icons.dashboard_outlined),
         _WorkspaceTab('courses', 'Courses', Icons.menu_book_outlined),
+        _WorkspaceTab('files', 'File Manager', Icons.folder_copy_outlined),
         _WorkspaceTab('materials', 'Materials', Icons.folder_open_outlined),
         _WorkspaceTab('exams', 'Exams', Icons.quiz_outlined),
         _WorkspaceTab('assignments', 'Assignments', Icons.assignment_outlined),

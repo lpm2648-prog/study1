@@ -320,6 +320,7 @@ class _FileManagerScreenState extends State<FileManagerScreen> {
     await _refreshClassOptions();
     if (!mounted) return;
     final canUploadToClass = _canCreateBatchFolders && _curricula.isNotEmpty;
+    final canUploadToBatch = _canCreateBatchFolders && _batches.isNotEmpty;
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -336,6 +337,12 @@ class _FileManagerScreenState extends State<FileManagerScreen> {
               title: const Text('Upload file'),
               onTap: () => Navigator.pop(context, 'upload'),
             ),
+            if (canUploadToBatch)
+              ListTile(
+                leading: const Icon(Icons.folder_shared_outlined),
+                title: const Text('Upload to batch folder'),
+                onTap: () => Navigator.pop(context, 'batch'),
+              ),
             if (canUploadToClass)
               ListTile(
                 leading: const Icon(Icons.school_outlined),
@@ -349,7 +356,107 @@ class _FileManagerScreenState extends State<FileManagerScreen> {
     if (!mounted) return;
     if (action == 'folder') await _createFolder();
     if (action == 'upload') await _uploadFile();
+    if (action == 'batch') await _uploadToBatch();
     if (action == 'class') await _uploadToClass();
+  }
+
+  Future<void> _uploadToBatch() async {
+    if (!_canCreateBatchFolders || _batches.isEmpty) return;
+
+    String? selectedBatchId;
+    final batchId = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Upload to batch folder'),
+          content: DropdownButtonFormField<String>(
+            initialValue: selectedBatchId,
+            decoration: const InputDecoration(labelText: 'Batch'),
+            items: _batches
+                .map((batch) {
+                  final id = batch['id']?.toString();
+                  final name =
+                      batch['name']?.toString() ??
+                      batch['batchName']?.toString() ??
+                      'Batch';
+                  return DropdownMenuItem<String>(
+                    value: id,
+                    child: Text(name, overflow: TextOverflow.ellipsis),
+                  );
+                })
+                .where((item) => item.value != null && item.value!.isNotEmpty)
+                .toList(),
+            onChanged: (value) => setDialogState(() => selectedBatchId = value),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: selectedBatchId == null
+                  ? null
+                  : () => Navigator.pop(dialogContext, selectedBatchId),
+              child: const Text('Choose batch'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (batchId == null) return;
+
+    final file = await _chooseFile();
+    if (file == null) return;
+
+    setState(() {
+      _isCreatingFolder = true;
+      _error = null;
+    });
+    try {
+      await _refresh(quiet: true);
+      if (_error != null) {
+        throw HighStudyApiException(
+          'Could not refresh the folder list: $_error',
+        );
+      }
+
+      var folder = _folders.where((item) {
+        final sharedBatchIds = item['sharedBatchIds'];
+        return item['parentFolderId'] == null &&
+            sharedBatchIds is List &&
+            sharedBatchIds.contains(batchId);
+      }).firstOrNull;
+
+      if (folder == null) {
+        final batch = _batches
+            .where((item) => item['id'] == batchId)
+            .firstOrNull;
+        final batchName =
+            batch?['name']?.toString() ??
+            batch?['batchName']?.toString() ??
+            'Batch';
+        final proposedFolderName = '$batchName Files';
+        final created = await HighStudyApiService.post('files/folders', {
+          'name': proposedFolderName.length > 120
+              ? proposedFolderName.substring(0, 120)
+              : proposedFolderName,
+          'batchId': batchId,
+        });
+        folder = created is Map ? Map<String, dynamic>.from(created) : null;
+        if (folder == null || folder['id'] is! String) {
+          throw const HighStudyApiException(
+            'The batch folder was not available. Refresh and try again.',
+          );
+        }
+        await _refresh(quiet: true);
+      }
+
+      await _uploadPickedFile(file, folder['id'] as String);
+    } catch (error) {
+      if (mounted) _showMessage('Could not prepare the batch folder: $error');
+    } finally {
+      if (mounted) setState(() => _isCreatingFolder = false);
+    }
   }
 
   Future<void> _uploadToClass() async {
