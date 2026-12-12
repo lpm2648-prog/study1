@@ -2318,9 +2318,15 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
                 child: Padding(
                   padding: const EdgeInsets.only(top: 10),
                   child: OutlinedButton.icon(
-                    onPressed: () => _openLink(record['fileUrl'] as String),
-                    icon: const Icon(Icons.open_in_new),
-                    label: const Text('Open material'),
+                    onPressed: () => _openMaterial(record),
+                    icon: Icon(
+                      _isPdfMaterial(record)
+                          ? Icons.picture_as_pdf_outlined
+                          : Icons.open_in_new,
+                    ),
+                    label: Text(
+                      _isPdfMaterial(record) ? 'Open PDF' : 'Open material',
+                    ),
                   ),
                 ),
               ),
@@ -3378,6 +3384,43 @@ class _MobileWorkspaceScreenState extends State<MobileWorkspaceScreen> {
     } catch (error) {
       _showMessage('Could not open this link: $error');
     }
+  }
+
+  bool _isPdfMaterial(Map<String, dynamic> record) {
+    final fileUrl = record['fileUrl']?.toString() ?? '';
+    final uri = Uri.tryParse(fileUrl);
+    return record['type'] == 'PDF_NOTE' ||
+        (uri?.path.toLowerCase().endsWith('.pdf') ?? false);
+  }
+
+  Future<void> _openMaterial(Map<String, dynamic> record) async {
+    final fileUrl = record['fileUrl'];
+    if (fileUrl is! String || fileUrl.isEmpty) {
+      _showMessage('This material has no valid file link.');
+      return;
+    }
+
+    if (!_isPdfMaterial(record)) {
+      await _openLink(fileUrl);
+      return;
+    }
+
+    final uri = Uri.tryParse(fileUrl);
+    final filename = uri?.pathSegments.lastOrNull;
+    if (filename == null || filename.isEmpty) {
+      _showMessage('This material has no valid PDF filename.');
+      return;
+    }
+
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => PdfViewerScreen.fromBytes(
+          downloadBytes: () =>
+              HighStudyApiService.downloadMaterialFile(filename),
+          title: record['title']?.toString() ?? 'PDF document',
+        ),
+      ),
+    );
   }
 
   Future<void> _openSharedFile(Map<String, dynamic> file) async {
